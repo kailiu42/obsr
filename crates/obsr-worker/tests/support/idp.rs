@@ -14,11 +14,11 @@ use tokio::task::JoinHandle;
 
 use super::tls::{self, Pki};
 
-pub(super) const CLIENT_ID: &str = "tls-fixture-worker";
-pub(super) const SECRET: &str = "initial-test-secret";
+pub(crate) const CLIENT_ID: &str = "tls-fixture-worker";
+pub(crate) const SECRET: &str = "initial-test-secret";
 
 #[derive(Clone)]
-pub(super) struct Credentials(Arc<Mutex<Issued>>);
+pub(crate) struct Credentials(Arc<Mutex<Issued>>);
 
 struct Issued {
     secret: String,
@@ -28,11 +28,11 @@ struct Issued {
 }
 
 impl Credentials {
-    pub(super) fn interrupt(&self) {
+    pub(crate) fn interrupt(&self) {
         self.0.lock().expect("IdP credentials").unavailable = true;
     }
 
-    pub(super) fn failures(&self) -> usize {
+    pub(crate) fn failures(&self) -> usize {
         self.0.lock().expect("IdP credentials").failures
     }
 
@@ -45,7 +45,7 @@ impl Credentials {
         (generation > 0 && generation <= count).then_some(generation)
     }
 
-    pub(super) fn rotate(&self, new_secret: &str) {
+    pub(crate) fn rotate(&self, new_secret: &str) {
         self.0.lock().expect("IdP credentials").secret = new_secret.to_owned();
     }
 }
@@ -58,15 +58,19 @@ struct IdpState {
     untrusted_gets: Arc<AtomicUsize>,
 }
 
-pub(super) struct Idp {
-    pub(super) issuer: String,
-    pub(super) credentials: Credentials,
-    pub(super) untrusted_gets: Arc<AtomicUsize>,
+pub(crate) struct Idp {
+    pub(crate) issuer: String,
+    pub(crate) credentials: Credentials,
+    untrusted_gets: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
 impl Idp {
-    pub(super) async fn start(pki: &Pki, expires_in: u64) -> Self {
+    pub(crate) fn untrusted_gets(&self) -> usize {
+        self.untrusted_gets.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn start(pki: &Pki, expires_in: u64) -> Self {
         let (listener, address) = tls::bind().await;
         let issuer = format!("https://{address}/realm");
         let credentials = Credentials(Arc::new(Mutex::new(Issued {

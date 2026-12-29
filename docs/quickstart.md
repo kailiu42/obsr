@@ -5,8 +5,8 @@ to build a spec-based RPM, inspect the result and log in the Web UI, and
 install the signed RPM from the published repository.
 
 > **Use a disposable local machine or VM, not a production or shared host
-> or cluster.** The worker runs in the privileged `obsr-workers` namespace
-> and uses nested Podman with the `vfs` storage driver. Build only the trusted
+> or cluster.** The native RPM worker runs in the privileged `obsr-workers`
+> namespace and builds inside KVM guests. Build only the trusted
 > example sources. The cluster publishes HTTPS on loopback port `8443` and
 > worker gRPC on loopback port `9443`; do not expose them beyond the host.
 
@@ -17,24 +17,25 @@ install the signed RPM from the published repository.
   [`versions.env`](../deploy/kind/versions.env)).
 - A running local, rootful Docker engine with Buildx (recommended), or rootful Podman.
   To use Podman, `export KIND_EXPERIMENTAL_PROVIDER=podman` before running
-  any kind commands and use the same provider throughout. Rootless Podman is
-  not supported for this quickstart; nested worker builds with it have not
-  been verified.
+  any kind commands and use the same provider throughout.
+- Hardware virtualization available to the host (nested virtualization
+  enabled when the host is a VM). The kind node must see `/dev/kvm` and
+  `/dev/vhost-vsock`, and the worker needs writable cgroup v2 CPU and
+  memory controllers. Make the devices available before creating the cluster.
+- A trusted x86-64 `kernel-obs-build` RPM with a matching kernel and initrd
+  verified to boot with virtio-vsock. For this example the initrd must
+  provide `modprobe` and `mkfs.ext4` with their dependencies. Use a project
+  boot RPM verified on the native KVM worker; the
+  [inspected stock Leap RPM](../deploy/worker/kernel-obs-build-initrd.md)
+  does not establish these prerequisites. The worker does not use host
+  boot files.
 - Bash, [rustup](https://rustup.rs/) and a host compiler/linker, OpenSSL, `jq`,
-  curl 7.77+, `rpmkeys` (typically in the `rpm` package), `cpio`, and `getent`.
+  curl 7.77+, `rpm` and `rpmkeys`, `cpio`, and `getent`.
 - Internet access to pull images, download build dependencies, and fetch the
   locked Leap 16.0 RPMs. Allow free disk space for both the local build cache
   and the copies of the images and RPMs in kind. The first run must pull
-  dependencies and build six images; subsequent runs can reuse local caches.
+  dependencies and build seven images; subsequent runs can reuse local caches.
 
-The nightly [kind RPM lifecycle](../crates/obsr-compat-qa/e2e/README.md) runs on
-Ubuntu 24.04 amd64. Other Linux x86_64 distributions with the prerequisites
-are expected to work but aren't covered by that workflow.
-
-On an Ubuntu 24.04 VM with 20 vCPUs, 24 GiB RAM and a 140 GiB disk,
-`quickstart` took about 25 minutes with the kind node image already pulled:
-19 minutes to build the six images and 96 seconds to fetch and verify the
-build root. These are reference figures, not minimum requirements.
 On Ubuntu 24.04, install the host packages below in addition to rustup and
 the three cluster tools. Make sure your user can run `docker info` directly.
 
@@ -48,11 +49,11 @@ Start with no `obsr-dev` cluster or `deploy/kind/.state/` directory. The
 compatibility harness uses the same cluster name and state directory as this
 quickstart; don't run them at the same time.
 
-The six gateway names must resolve to IPv4 loopback (`127.0.0.1`) on the host.
+The seven gateway names must resolve to IPv4 loopback (`127.0.0.1`) on the host.
 Check them before starting:
 
 ```bash
-for host in api build id worker storage download; do
+for host in api build id worker storage download mcp; do
   getent ahostsv4 "$host.obsr.localhost"
 done
 ```
@@ -61,11 +62,11 @@ If your resolver doesn't handle these `.localhost` subdomains, add this line
 to `/etc/hosts`:
 
 ```text
-127.0.0.1 api.obsr.localhost build.obsr.localhost id.obsr.localhost worker.obsr.localhost storage.obsr.localhost download.obsr.localhost
+127.0.0.1 api.obsr.localhost build.obsr.localhost id.obsr.localhost worker.obsr.localhost storage.obsr.localhost download.obsr.localhost mcp.obsr.localhost
 ```
 
 Alternatively, set `export OBSR_DEV_DOMAIN=obsr.test` for a new environment
-and add the same six names under `obsr.test` to `/etc/hosts`. Use your domain
+and add the same seven names under `obsr.test` to `/etc/hosts`. Use your domain
 in place of `obsr.localhost` in the browser links below. Changing the domain
 of an existing cluster requires `down --purge`, which deletes its data and
 local keys.
@@ -76,18 +77,21 @@ Run the commands from the repository root in Bash:
 
 ```bash
 cargo build --locked -p obsr-osc -p obsr-compat-qa
-deploy/kind/obsr-kind.sh quickstart
+boot_rpm=/absolute/path/to/your/kernel-obs-build.x86_64.rpm
+deploy/kind/obsr-kind.sh quickstart "$boot_rpm"
 ```
 
 The command builds and loads the local `obsr-*:quickstart` images, deploys
 the API, Web UI, build and publication services, and worker, then seeds
-`obsr-quickstart:base` with the verified Leap 16.0 build dependencies. It
+`obsr-quickstart:base` with the verified Leap 16.0 build dependencies and
+adds the supplied RPM to the project's `VMinstall` inputs. It
 configures the instance's download URL and writes a credential-free
 `deploy/kind/.state/oscrc` with the API URL and development CA.
 
-Use `deploy/kind/obsr-kind.sh quickstart --skip-build` to reuse all six local
-images when they match this checkout, for example after resolving a failure
-in the deployment or build-root import steps.
+Use `deploy/kind/obsr-kind.sh quickstart --skip-build "$boot_rpm"` to reuse
+the seven local images when they match this checkout, for example after
+resolving a deployment or import failure. Start with a fresh cluster if you
+change the boot RPM, so the repository does not retain a competing version.
 
 ## Sign in as Alice
 
@@ -142,13 +146,7 @@ osc meta prj home:alice -F - <<'XML'
 XML
 ```
 
-Projects require VM isolation by default. The local kind worker uses Podman,
-so explicitly allow it to build this trusted example. This command is only
-for the managed development cluster.
-
-```bash
-deploy/kind/obsr-kind.sh allow-containers home:alice
-```
+Keep the project's default VM isolation; the native RPM/KVM worker satisfies it.
 
 Create a package and generate the project signing key:
 
@@ -255,7 +253,7 @@ verify_install fedora verify-dnf.sh
 ## Clean up
 
 Sign out before destroying the cluster. `down --purge` deletes the cluster,
-its volumes, and its local credentials and keys. Remove the six image tags
+its volumes, and its local credentials and keys. Remove the seven image tags
 and the quickstart working files, including the isolated token store:
 
 ```bash
@@ -266,7 +264,7 @@ prefix=
 if [ "$engine" = podman ]; then
   prefix=localhost/
 fi
-for target in admin backend api webui publisher worker; do
+for target in admin backend api webui mcp publisher worker; do
   "$engine" image rm "${prefix}obsr-$target:quickstart"
 done
 rm -rf -- "$repo/target/quickstart"
@@ -295,9 +293,12 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
   If startup failed before you set `state`, use
   `state="$PWD/deploy/kind/.state"` from the repository root.
 - **Build stays `scheduled`:** Check `osc results --xml home:alice
-  obsr-e2e-hello` for a `details` message about worker isolation or other
-  policy requirements. If the project still requires VM isolation,
-  run the `allow-containers home:alice` step above.
+  obsr-e2e-hello` for a `details` message about worker availability or
+  policy requirements. Check worker readiness; do not change isolation to
+  recover an unavailable KVM worker.
+- **Build fails with `ProjectBoot`:** Check that the selected project boot
+  RPM matches x86-64, is tagged `vminstall="1"` in the buildinfo, and supplies
+  the kernel, initrd, virtio-vsock and required early boot tools.
 - **Build stays `unresolvable`:** Inspect the package status details and
   check that Alice's `standard` repository links to `obsr-quickstart:base`
   with the correct architecture. The base binary listing should contain the
@@ -309,8 +310,8 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
   osc api '/build/obsr-quickstart:base/standard/x86_64/_repository'
   ```
 
-  If the listing is incomplete, rerun `quickstart --skip-build` to finish
-  importing the build root.
+  If the listing is incomplete, rerun `quickstart --skip-build "$boot_rpm"`
+  to finish importing the build root.
 - **A locked Leap RPM returns 404:** The error shows the final download URL.
   Check for the exact locked RPM on the default
   [openSUSE Leap 16.0 OSS CDN](https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/).

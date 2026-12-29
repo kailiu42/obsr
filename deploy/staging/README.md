@@ -1216,5 +1216,12 @@ Staging issuer above. Install the `obsr-staging-worker-oidc` credential
 as its protected secret file. Create a separate service account client
 with the same audience and role for each additional pool; do not share a
 client with production. Confirm that each instance drains independently
-and that an RPM and a Debian build both publish downloadable artifacts
-before treating Staging as operational.
+and that an RPM build publishes downloadable artifacts. Provide compatible
+`kernel-obs-build` and early boot tools through each build project's frozen
+`VMinstall` inputs; the worker does not use boot files from the host.
+
+For Debian, Arch, or Alpine coverage, configure a separate certified
+[native Pod pool](../helm/obsr/docs/k3s-pod-worker.md), explicitly route the
+test projects to it, and verify that each publishes downloadable artifacts.
+Kata satisfies `vm` isolation, but not a strict `kvm` policy. Do not
+relax project isolation to move builds to that pool.

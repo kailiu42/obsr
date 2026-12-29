@@ -31,16 +31,20 @@ pub(super) fn terminal(root: &Path) -> Result<bool> {
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Progress {
-    pub(super) round: u8,
-    pub(super) excluded: Vec<String>,
+    // Read old native round-zero progress, but never resume legacy replacement
+    // state or write any of its fields.
+    #[serde(default, skip_serializing)]
+    round: u8,
+    #[serde(default, skip_serializing)]
+    excluded: Vec<String>,
     pub(super) started: bool,
     pub(super) transfer_started: bool,
     pub(super) wait_since: Option<u64>,
     pub(super) pull_since: Option<u64>,
     pub(super) deadline: u64,
     pub(super) began: u64,
-    pub(super) ticket_until: u64,
-    pub(super) replacement: Option<Replacement>,
+    #[serde(default, skip_serializing)]
+    replacement: Option<serde::de::IgnoredAny>,
     pub(super) last_log: u64,
     pub(super) source_offset: u64,
     pub(super) log_bytes: u64,
@@ -50,17 +54,19 @@ pub(super) struct Progress {
     sample: Vec<u8>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct Replacement {
-    pub(super) node: String,
-    pub(super) wait_for_ticket: bool,
-}
-
 impl Progress {
     pub(super) fn load(root: &Path) -> Result<Self> {
         match fs::read(root.join(PROGRESS)) {
             Ok(bytes) => {
-                Ok(serde_json::from_slice(&bytes).context("decoding Kubernetes job state")?)
+                let progress: Self =
+                    serde_json::from_slice(&bytes).context("decoding Kubernetes job state")?;
+                ensure!(
+                    progress.round == 0
+                        && progress.excluded.is_empty()
+                        && progress.replacement.is_none(),
+                    "legacy Kubernetes node replacement cannot be recovered"
+                );
+                Ok(progress)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
@@ -82,17 +88,6 @@ impl Progress {
             self.sample_seq = Some(seq);
             self.sample = sample.encode_to_vec();
         }
-    }
-
-    pub(super) fn retry(&mut self, node: &str) {
-        self.round += 1;
-        self.excluded.push(node.to_owned());
-        self.wait_since = None;
-        self.pull_since = None;
-        self.source_offset = 0;
-        self.log_finalized = false;
-        self.sample_seq = None;
-        self.sample.clear();
     }
 }
 

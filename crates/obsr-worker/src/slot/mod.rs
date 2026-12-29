@@ -19,7 +19,7 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use crate::{Runtime, executor::pesign::Mode, gateway, resources::Execution, rollout::Comparison};
+use crate::{Runtime, executor::pesign::Mode, gateway};
 
 pub(crate) const OWNER: &str = ".obsr-slot";
 
@@ -178,7 +178,6 @@ pub(crate) struct Handle {
     pub(super) cap: watch::Sender<CapabilityToken>,
     pub(super) lease: watch::Sender<Option<LeaseConnection>>,
     pub cancel: watch::Sender<CancelMode>,
-    pub sysrq: mpsc::Sender<String>,
 }
 
 impl Handle {
@@ -226,8 +225,6 @@ impl LeaseConnection {
 }
 
 pub(crate) struct Launch {
-    pub(super) execution: Execution,
-    pub(super) shadow: Option<Comparison>,
     pub(super) revision: u32,
     pub(super) deadline: Instant,
     pub(super) pesign_admitted: bool,
@@ -289,7 +286,7 @@ fn start(
         Some(kube) if accepted.is_some() => kube.initialize(slot, &assign),
         _ => Ok(()),
     };
-    let (cap, lease, execution, shadow, pesign_admitted, yocto) = match accepted {
+    let (cap, lease, pesign_admitted, yocto) = match accepted {
         Some((token, launch)) => (
             token,
             Some(LeaseConnection {
@@ -297,8 +294,6 @@ fn start(
                 revision: launch.revision,
                 deadline: launch.deadline,
             }),
-            launch.execution,
-            launch.shadow,
             launch.pesign_admitted,
             launch.yocto,
         ),
@@ -308,8 +303,6 @@ fn start(
             CapabilityToken::try_from("obsrcap.pending.resume".to_owned())
                 .expect("fixed inert recovery token is syntactically valid"),
             None,
-            Execution::Legacy,
-            None,
             false,
             None,
         ),
@@ -317,14 +310,11 @@ fn start(
     let (cap, cap_rx) = watch::channel(cap);
     let (lease, lease_rx) = watch::channel(lease);
     let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
-    let (sysrq, sysrq_rx) = mpsc::channel(8);
     let job = Job {
         id: assign.job_id,
         attempt: assign.attempt,
         slot,
         grant: assign.grant,
-        execution,
-        shadow,
         pesign_admitted,
         generation: assign.lease_id,
         root: kube.map_or_else(
@@ -369,10 +359,7 @@ fn start(
                 .await
         })
     } else {
-        tokio::spawn(async move {
-            job.run(assign.buildinfo, control, sysrq_rx, notifications)
-                .await
-        })
+        tokio::spawn(async move { job.run(assign.buildinfo, control, notifications).await })
     };
     tokio::spawn(async move {
         let diagnostic = match worker.await {
@@ -406,12 +393,7 @@ fn start(
             .increment(1);
         let _ = events.send(Event::Finished(slot, report));
     });
-    Handle {
-        cap,
-        lease,
-        cancel,
-        sysrq,
-    }
+    Handle { cap, lease, cancel }
 }
 
 pub(crate) struct Job {
@@ -419,8 +401,6 @@ pub(crate) struct Job {
     pub attempt: u32,
     pub(crate) slot: u32,
     pub(crate) grant: Option<ResourceGrant>,
-    execution: Execution,
-    shadow: Option<Comparison>,
     pesign_admitted: bool,
     generation: u64,
     pub root: PathBuf,
@@ -493,8 +473,6 @@ impl Job {
                 attempt: assign.attempt,
                 slot,
                 grant: assign.grant,
-                execution: Execution::Legacy,
-                shadow: None,
                 pesign_admitted: false,
                 generation: assign.lease_id,
                 root,

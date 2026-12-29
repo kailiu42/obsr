@@ -2,14 +2,11 @@
 
 use serde_json::Value;
 
-use crate::pod::{
-    NATIVE_PREFLIGHT_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE, PREFLIGHT_EXIT_CODE,
-};
+use crate::pod::{NATIVE_PREFLIGHT_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE};
 
 /// A controller observation. Transfer start must be retained across later snapshots.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct PodState<'a> {
-    pub node: Option<&'a str>,
+pub(super) struct PodState {
     pub scheduled: bool,
     pub transfer_started: bool,
     pub build_terminated: bool,
@@ -33,8 +30,8 @@ pub(super) enum Outcome {
     DeadlineExceeded,
 }
 
-/// Report scheduling, the retry boundary, and the strongest available failure evidence.
-pub(super) fn classify(pod: &Value) -> PodState<'_> {
+/// Report scheduling, phase transitions, and the strongest available failure evidence.
+pub(super) fn classify(pod: &Value) -> PodState {
     let node = pod["spec"]["nodeName"]
         .as_str()
         .filter(|name| !name.is_empty());
@@ -44,7 +41,6 @@ pub(super) fn classify(pod: &Value) -> PodState<'_> {
     let transfer_started = transfer.is_some_and(container_started);
     let build = container_statuses(status).find(|container| container["name"] == "build");
     PodState {
-        node,
         scheduled,
         transfer_started,
         build_terminated: transfer_started || build.and_then(current_termination).is_some(),
@@ -112,12 +108,6 @@ fn outcome(
             if termination["reason"] == "OOMKilled" {
                 return Outcome::OomKilled;
             }
-            if termination["exitCode"]
-                .as_i64()
-                .is_some_and(|code| code == 1 || code == i64::from(PREFLIGHT_EXIT_CODE))
-            {
-                return Outcome::NodeFailure;
-            }
         }
     }
 
@@ -178,9 +168,6 @@ fn disk_limit_message(message: &str) -> bool {
         || message
             .strip_prefix("Container ")
             .is_some_and(|message| message.contains(" exceeded its local ephemeral storage limit "))
-        || message
-            .strip_prefix("Usage of EmptyDir volume ")
-            .is_some_and(|message| message.contains(" exceeds the limit "))
 }
 
 fn condition<'a>(status: &'a Value, kind: &str, state: &str) -> Option<&'a Value> {
@@ -283,7 +270,6 @@ mod tests {
         assert_eq!(classify(&pod).outcome, Outcome::Unschedulable);
         pod["spec"] = json!({"nodeName": "node-1"});
         let bound = classify(&pod);
-        assert_eq!(bound.node, Some("node-1"));
         assert!(bound.scheduled);
         assert_eq!(bound.outcome, Outcome::Running);
     }
@@ -293,7 +279,6 @@ mod tests {
         for message in [
             "Container build exceeded its local ephemeral storage limit \"16Mi\". ",
             "Pod ephemeral local storage usage exceeds the total limit of containers 16Mi. ",
-            "Usage of EmptyDir volume \"work\" exceeds the limit \"16Mi\". ",
         ] {
             let pod =
                 json!({"status": {"phase": "Failed", "reason": "Evicted", "message": message}});
@@ -405,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn disruption_and_build_preflight_failure_are_node_failures() {
+    fn disruption_is_a_node_failure_only_when_the_pod_has_stopped() {
         let mut pod = json!({
             "status": {
                 "phase": "Running",
@@ -414,11 +399,6 @@ mod tests {
         });
         assert_eq!(classify(&pod).outcome, Outcome::Running);
         pod["status"]["phase"] = json!("Failed");
-        assert_eq!(classify(&pod).outcome, Outcome::NodeFailure);
-        pod["status"]["conditions"] = json!([]);
-        pod["status"]["initContainerStatuses"] = json!([
-            {"name": "build", "state": {"terminated": {"reason": "Error", "exitCode": PREFLIGHT_EXIT_CODE}}}
-        ]);
         assert_eq!(classify(&pod).outcome, Outcome::NodeFailure);
     }
 
@@ -461,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_retry_boundary_uses_evidence_the_container_ran() {
+    fn transfer_start_uses_evidence_the_container_ran() {
         for (state, started) in [
             (json!({"waiting": {"reason": "PodInitializing"}}), false),
             (json!({"running": {}}), true),

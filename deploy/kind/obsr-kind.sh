@@ -366,6 +366,10 @@ deploy() {
 }
 deploy_worker() {
     require_cluster
+    container_engine
+    "$KIND_EXPERIMENTAL_PROVIDER" exec "$cluster-control-plane" \
+        sh -ec 'test -c /dev/kvm && test -c /dev/vhost-vsock' ||
+        die 'the kind node must have /dev/kvm and /dev/vhost-vsock; enable them on the host before creating the cluster'
     credentials
     namespace obsr-workers
     k label --overwrite namespace obsr-workers pod-security.kubernetes.io/enforce=privileged
@@ -456,28 +460,52 @@ quickstart_rollout() {
     k -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 }
 
-quickstart_seed() {
-    local api=$1 download_url=$2 archive=$3 scratch
+quickstart_seed() (
+    local api=$1 download_url=$2 archive=$3 boot_rpm=$4 boot_name=$5 scratch token
+    local project=obsr-quickstart:base
     # shellcheck source=../../crates/obsr-compat-qa/scripts/kind-login.sh
     source "$repo/crates/obsr-compat-qa/scripts/kind-login.sh"
-    (
-        scratch=$(mktemp -d "$state/login.XXXXXXXX")
-        trap 'rm -rf -- "$scratch"' EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        credentials
-        login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch"
-    ) |
+    scratch=$(mktemp -d "$state/login.XXXXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    credentials
+    login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch" |
         cargo run --locked -q -p obsr-compat-qa -- e2e seed-base \
             --api "$api" --download-url "$download_url" --ca "$state/ca.crt" \
-            --archive "$archive" --project obsr-quickstart:base --admin-token-stdin
-}
+            --archive "$archive" --project "$project" --admin-token-stdin
+
+    token=$(login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch")
+    [[ $token =~ ^[A-Za-z0-9._-]+$ ]] || die 'invalid OIDC access token'
+    printf 'Authorization: Bearer %s\n' "$token" >"$scratch/authorization"
+    local -a put=(curl --disable --fail --silent --show-error --noproxy '*' --max-time 120
+        --cacert "$state/ca.crt" --header "@$scratch/authorization" --request PUT)
+    "${put[@]}" --header 'Content-Type: application/octet-stream' --upload-file "$boot_rpm" \
+        "$api/build/$project/standard/x86_64/_repository/$boot_name" >/dev/null
+    {
+        cat "$repo/crates/obsr-compat-qa/e2e/fixtures/base/prjconf"
+        printf '\nVMinstall: kernel-obs-build\n'
+    } | "${put[@]}" --header 'Content-Type: text/plain' --data-binary @- \
+        "$api/source/$project/_config" >/dev/null
+)
 
 quickstart() (
     # Do not trace or export the credentials sourced by the deployment and login.
     set +avx
-    [[ $# == 0 || ( $# == 1 && $1 == --skip-build ) ]] || die 'use quickstart [--skip-build]'
-    need cargo rpmkeys cpio getent
+    local skip_build=false boot_rpm boot_name
+    if [[ ${1:-} == --skip-build ]]; then
+        skip_build=true
+        shift
+    fi
+    [[ $# == 1 ]] || die 'use quickstart [--skip-build] BOOT_RPM'
+    need cargo rpm rpmkeys cpio getent realpath
+    [[ $(uname -m) == x86_64 && -c /dev/kvm && -c /dev/vhost-vsock ]] ||
+        die 'quickstart needs Linux x86_64 with /dev/kvm and /dev/vhost-vsock'
+    boot_rpm=$(realpath -e -- "$1") && [[ -f $boot_rpm && -r $boot_rpm ]] ||
+        die 'provide a readable, trusted kernel-obs-build RPM'
+    boot_name=$(rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$boot_rpm") &&
+        [[ $boot_name =~ ^kernel-obs-build-[A-Za-z0-9._+~-]+\.x86_64\.rpm$ ]] ||
+        die 'BOOT_RPM must be an x86_64 kernel-obs-build RPM'
     quickstart_hosts
 
     cd -- "$repo"
@@ -487,7 +515,7 @@ quickstart() (
     local -a images=() app_values=()
     local -A image_ids=()
     timed_stage 'Prepare the kind environment' up
-    if [[ $# == 0 ]]; then
+    if [[ $skip_build == false ]]; then
         timed_stage 'Build local OBSR images' build_images "$tag"
     fi
 
@@ -521,14 +549,15 @@ quickstart() (
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443" \
         "${app_values[@]}"
-    timed_stage 'Deploy the privileged development worker' deploy_worker \
+    timed_stage 'Deploy the native KVM worker' deploy_worker \
         --set-string "global.image.registry=$registry" --set-string "worker.image.tag=$tag" \
         --set-string worker.image.pullPolicy=Never \
         --set-string "worker.podAnnotations.quickstart-image-id=${image_ids[worker]}"
     timed_stage 'Wait for the OBSR and worker rollouts' quickstart_rollout
     timed_stage 'Prepare the Leap build root' cargo run --locked -q -p obsr-compat-qa -- \
         e2e base-archive --cache "$work/rpms" --out "$work/base.cpio"
-    timed_stage 'Seed obsr-quickstart:base' quickstart_seed "$api" "$download_url" "$work/base.cpio"
+    timed_stage 'Seed obsr-quickstart:base and project boot inputs' \
+        quickstart_seed "$api" "$download_url" "$work/base.cpio" "$boot_rpm" "$boot_name"
 
     oscrc=$(mktemp "$state/oscrc.XXXXXXXX")
     printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$oscrc"
@@ -707,7 +736,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|mcp-ingress-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|mcp-ingress-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build] BOOT_RPM|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in

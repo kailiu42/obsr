@@ -71,11 +71,6 @@ tests:
           content:
             name: workspace
             emptyDir: {}
-      - contains:
-          path: spec.template.spec.volumes
-          content:
-            name: podman
-            emptyDir: {}
 
   - it: allocates KVM devices through extended resources without a host volume
     values: [../../../kind/values-worker.yaml]
@@ -90,11 +85,6 @@ tests:
           path: spec.template.spec.containers[0].resources.limits
           value:
             devices.example.net/kvm: 1
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: podman
-            emptyDir: {}
 
   - it: generates CPU and memory limits without replacing requests or device limits
     values: [../../../kind/values-worker.yaml]

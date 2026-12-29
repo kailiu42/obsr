@@ -474,7 +474,7 @@ fn packs_alpine_pins_but_rejects_another_repository_or_engine() -> Result<()> {
     info.config = Some("Type: apk\nRepotype: apk\nBuildFlags: buildengine.apk:0\n".into());
     assert_pack_error(
         pack(root.path(), &info, &prepared, 4096, 4096),
-        "APKBUILD requires the native obs-build engine",
+        "unsupported native build engine",
     );
     Ok(())
 }

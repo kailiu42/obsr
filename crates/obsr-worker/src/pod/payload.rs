@@ -1,9 +1,10 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use obsr_proto::worker::v1::ResourceGrant;
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 
 pub(super) const WORK: &str = "/work";
@@ -11,14 +12,13 @@ pub(super) const INPUT: &str = "/input";
 pub(super) const OUTPUT: &str = "/output";
 pub(super) const ENGINE: &str = "OBSR_POD_ENGINE";
 const JOB: &str = "/job/input.gz";
-pub(super) const BUILD_INPUT: &str = ".pod-build-input.gz";
 
 // Leave room for the Kubernetes object and its other fields.
 const MAX_COMPRESSED_BYTES: usize = 768 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Controller-provided configuration and input manifest, without credentials.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Payload {
     /// Original OBS buildinfo XML.
@@ -29,19 +29,18 @@ pub struct Payload {
     pub trusted_origins: Vec<String>,
     /// Optional PEM bundle replacing system TLS roots.
     pub storage_ca: Option<String>,
-    /// Maximum number of obs-build jobs.
+    /// Maximum number of build jobs.
     pub jobs: u32,
     /// Dispatcher job identifier for OBS metadata.
     pub job_id: u64,
     /// Dispatcher worker identity for OBS metadata.
     pub worker_id: String,
-    /// Dedicated scratch resource limits for a native RPM attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native: Option<NativeInput>,
+    /// Dedicated scratch resource limits for a native attempt.
+    pub native: NativeInput,
 }
 
-/// Controller-selected budget for a native RPM Pod, without lease credentials.
-#[derive(Debug, Serialize, Deserialize)]
+/// Controller-selected budget for a native Pod, without lease credentials.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeInput {
     /// Dispatcher attempt number.
@@ -58,11 +57,19 @@ pub struct NativeInput {
     pub output_bytes: u64,
 }
 
-pub(super) fn native_engine() -> Result<bool> {
-    match std::env::var(ENGINE) {
-        Ok(value) if value == "native-rpm" => Ok(true),
+pub(super) fn require_native_engine() -> Result<()> {
+    ensure!(
+        std::env::var(ENGINE).is_ok_and(|value| value == crate::kube::NATIVE_CAPABILITY),
+        "missing native Pod build engine"
+    );
+    Ok(())
+}
+
+pub(super) fn is_kata() -> Result<bool> {
+    match std::env::var("OBSR_POD_ISOLATION") {
         Err(std::env::VarError::NotPresent) => Ok(false),
-        _ => bail!("invalid Pod build engine"),
+        Ok(value) if value == "kata" => Ok(true),
+        _ => anyhow::bail!("invalid Pod isolation mode"),
     }
 }
 
@@ -82,52 +89,45 @@ impl Payload {
     }
 
     pub(super) fn read() -> Result<Self> {
+        require_native_engine()?;
         let bytes = bounded(File::open(JOB)?, MAX_COMPRESSED_BYTES)?;
-        let payload: Self = decompress(bytes.as_slice())?;
-        payload.validate()?;
+        Self::decode(bytes.as_slice())
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            payload.native.is_some() == native_engine()?,
-            "Pod build engine disagrees with projected job payload"
+            bytes.len() <= MAX_COMPRESSED_BYTES,
+            "job payload is too large"
         );
+        let payload: Self = decompress(bytes)?;
+        payload.validate()?;
         Ok(payload)
     }
 
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.jobs != 0,
-            "job payload must request nonzero build jobs"
+            self.jobs != 0
+                && self.job_id != 0
+                && !self.worker_id.is_empty()
+                && self.native.attempt != 0
+                && self.native.wall_timeout_ms != 0
+                && self.native.max_log_bytes != 0
+                && self.native.input_bytes != 0
+                && self.native.output_bytes != 0,
+            "missing native Pod limits or identity"
         );
-        if let Some(native) = &self.native {
-            ensure!(
-                self.job_id != 0
-                    && native.attempt != 0
-                    && !native.grant.is_empty()
-                    && native.wall_timeout_ms != 0
-                    && native.max_log_bytes != 0
-                    && native.input_bytes != 0
-                    && native.output_bytes != 0,
-                "missing native RPM Pod limits or identity"
-            );
-        }
+        let grant = ResourceGrant::decode(self.native.grant.as_slice())?;
+        ensure!(
+            grant.jobs == self.jobs
+                && grant.charged.is_some_and(|charge| {
+                    charge.cpu_millis != 0
+                        && charge.cpu_millis <= grant.cpu_limit_millis
+                        && charge.memory_bytes != 0
+                        && charge.disk_bytes != 0
+                }),
+            "invalid native Pod resource grant"
+        );
         Ok(())
-    }
-}
-
-/// Only the fields required to execute obs-build cross into the build container.
-#[derive(Serialize, Deserialize)]
-pub(super) struct BuildInput {
-    pub(super) buildinfo: Vec<u8>,
-    pub(super) jobs: u32,
-}
-
-impl BuildInput {
-    pub(super) fn write(&self, root: &Path) -> Result<()> {
-        File::create_new(root.join(BUILD_INPUT))?.write_all(&compress(self)?)?;
-        Ok(())
-    }
-
-    pub(super) fn read(root: &Path) -> Result<Self> {
-        decompress(File::open(root.join(BUILD_INPUT))?)
     }
 }
 

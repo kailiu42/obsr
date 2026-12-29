@@ -27,4 +27,5 @@ worker:
     storage:
       trusted_origins: [https://storage.obsr.localhost:8443]
     build:
-      vm_type: podman
+      vm_type: kvm
+      native_kvm: {}

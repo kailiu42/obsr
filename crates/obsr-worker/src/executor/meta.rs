@@ -2,10 +2,23 @@
 
 use std::fmt::Write;
 
-use anyhow::{Context, Result};
-use obsr_model::xml::BuildInfo;
+use anyhow::{Context, Result, ensure};
+use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 
-use super::rpmlist::{dependency_name, is_extra_source};
+fn dependency_name(dep: &BuildDependency) -> Result<&str> {
+    let name = dep
+        .name
+        .as_deref()
+        .context("build dependency has no name")?;
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with("__sysroot__")
+            && !name.contains(['/', ':', '\\'])
+            && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+        "invalid build dependency name {name:?}"
+    );
+    Ok(name)
+}
 
 /// Renders the verified source checksum and direct dependency header checksums.
 ///
@@ -21,7 +34,13 @@ pub(crate) fn render(info: &BuildInfo) -> Result<String> {
     let mut deps = info
         .build_dependencies
         .iter()
-        .filter(|dep| dep.notmeta != Some(true) && !is_extra_source(dep))
+        .filter(|dep| {
+            dep.notmeta != Some(true)
+                && !dep
+                    .repoarch
+                    .as_ref()
+                    .is_some_and(|arch| arch.as_str() == "src")
+        })
         .map(|dep| {
             let name = dependency_name(dep)?;
             let checksum = dep
@@ -43,8 +62,6 @@ pub(crate) fn render(info: &BuildInfo) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use obsr_model::xml::buildinfo::BuildDependency;
-
     use super::*;
 
     #[test]

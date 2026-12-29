@@ -32,7 +32,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
     let (memory, swap, disk) = match build.vm_type {
         VmType::Kvm => (
             u64::from(build.vm.memory) * MIB,
-            u64::from(build.vm.swap) * MIB,
+            0,
             u64::from(build.vm.disk) * MIB,
         ),
         VmType::Podman => {
@@ -58,10 +58,10 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         worker_id: worker.id.clone(),
         pool: worker.pool.clone(),
         hostarch: worker.hostarch.clone(),
-        buildarch: if config.native_only() {
-            vec![worker.hostarch.clone()]
-        } else {
+        buildarch: if config.yocto.is_some() {
             build_arches(&worker.hostarch, cpu.nativeonly)?
+        } else {
+            vec![worker.hostarch.clone()]
         },
         hardware: Some(Hardware {
             cpu_flags: cpu.flags.into_iter().map(str::to_owned).collect(),
@@ -104,17 +104,6 @@ pub(crate) fn physical_memory() -> Result<(u64, u64)> {
     parse_meminfo(&meminfo)
 }
 
-/// Return a personality helper if the host can build the architecture but needs one.
-pub(crate) fn helper(hostarch: &str, arch: &str) -> Result<Option<&'static str>> {
-    for entry in supported(hostarch)? {
-        let (target, helper) = split_entry(entry);
-        if arch == target {
-            return Ok(helper);
-        }
-    }
-    bail!("architecture {arch} cannot be built on {hostarch}")
-}
-
 pub(crate) fn validate_hostarch(hostarch: &str) -> Result<()> {
     supported(hostarch).map(|_| ())
 }
@@ -122,17 +111,12 @@ pub(crate) fn validate_hostarch(hostarch: &str) -> Result<()> {
 fn build_arches(hostarch: &str, nativeonly: bool) -> Result<Vec<String>> {
     Ok(supported(hostarch)?
         .iter()
-        .map(|entry| split_entry(entry))
-        .filter(|(_, helper)| !nativeonly || helper.is_none())
-        .map(|(arch, _)| arch.to_owned())
+        .filter_map(|entry| match entry.split_once(':') {
+            Some((arch, _)) if !nativeonly => Some(arch.to_owned()),
+            Some(_) => None,
+            None => Some((*entry).to_owned()),
+        })
         .collect())
-}
-
-fn split_entry(entry: &'static str) -> (&'static str, Option<&'static str>) {
-    match entry.split_once(':') {
-        Some((arch, helper)) => (arch, Some(helper)),
-        None => (entry, None),
-    }
 }
 
 // Host mappings from upstream OBS BSCando.pm. Order is the upstream buildarch order.
@@ -470,16 +454,9 @@ cpu       : POWER9, altivec supported
     }
 
     #[test]
-    fn cando_preserves_personalities_and_rejects_unrelated_architectures() -> Result<()> {
-        assert_eq!(build_arches("x86_64", false)?, ["x86_64", "i586", "i686"]);
-        assert_eq!(helper("x86_64", "x86_64")?, None);
-        assert_eq!(helper("x86_64", "i686")?, Some("linux32"));
-        assert_eq!(helper("aarch64", "armv7hl")?, Some("linux32"));
-        assert_eq!(helper("parisc", "hppa64")?, Some("linux64"));
-        assert_eq!(helper("mips64", "mips")?, Some("mips32"));
-        assert!(helper("x86_64", "aarch64").is_err());
-        assert!(helper("unknown", "unknown").is_err());
-        Ok(())
+    fn host_architecture_must_be_known() {
+        assert!(validate_hostarch("x86_64").is_ok());
+        assert!(validate_hostarch("unknown").is_err());
     }
 
     #[test]

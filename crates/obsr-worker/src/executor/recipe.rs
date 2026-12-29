@@ -8,7 +8,7 @@ pub(crate) const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) struct RecipeError(pub(crate) &'static str);
 
 impl RecipeError {
-    pub(super) fn check(condition: bool, reason: &'static str) -> Result<(), Self> {
+    pub(crate) fn check(condition: bool, reason: &'static str) -> Result<(), Self> {
         condition.then_some(()).ok_or(Self(reason))
     }
 }
@@ -16,7 +16,6 @@ impl RecipeError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecipeFeatures {
     pub(crate) needs_binaries: bool,
-    pub(crate) needs_obspackage: bool,
     pub(crate) needs_project_certificate: bool,
     pub(crate) needs_project_public_key: bool,
 }
@@ -31,7 +30,6 @@ impl RecipeFeatures {
     }
 
     pub(crate) fn inspect_line(&mut self, line: &[u8]) -> Result<(), RecipeError> {
-        const OBS_PACKAGE: &[u8] = b"@OBS_PACKAGE@";
         let trimmed = line.trim_ascii();
         if let Some(marker) = trimmed
             .strip_prefix(b"#")
@@ -50,11 +48,6 @@ impl RecipeFeatures {
                 }
                 _ => {}
             }
-        }
-        if !self.needs_obspackage {
-            self.needs_obspackage = line
-                .windows(OBS_PACKAGE.len())
-                .any(|window| window == OBS_PACKAGE);
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! Adapt verified worker inputs to the native builder's private wire format.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, Permissions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, Write as _},
     os::unix::fs::{FileExt as _, PermissionsExt as _},
@@ -18,7 +18,7 @@ use obsr_builder::{
     },
     driver::Cancellation,
 };
-use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
+use obsr_buildrecipe::prjconf::BuildConfig;
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::builder::{MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, v1};
 use obsr_storage_client::worker::DataPlaneError;
@@ -50,6 +50,138 @@ pub(crate) struct NativeInputs {
     pub(crate) objects: NamedTempFile,
 }
 
+/// Checks assignment data before any source or package is downloaded.
+pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str) -> Result<()> {
+    let info = plan.info;
+    let format = native_format(plan, arch)?;
+    ensure!(
+        info.project.is_some() && info.repository.is_some() && info.package.is_some(),
+        "buildinfo lacks a build target"
+    );
+    ensure!(
+        info.srcmd5.is_some() || info.verifymd5.is_some(),
+        "buildinfo has no source checksum"
+    );
+    ensure!(
+        info.reprorepoid.is_none() && info.reprojobid.is_none(),
+        "_reproduciblecheck builds are not supported"
+    );
+    ensure!(
+        info.system_paths.is_empty()
+            && !info.build_dependencies.iter().any(|dep| {
+                [dep.sysroot, dep.cbpreinstall, dep.cbinstall].contains(&Some(true))
+            }),
+        "cross builds are not supported"
+    );
+    ensure!(
+        info.modules.is_empty()
+            && info.modularity_package.is_none()
+            && info.modularity_srcmd5.is_none()
+            && info.modularity_macros.is_none()
+            && info.modularity_label.is_none()
+            && info.modularity_platform.is_none()
+            && info.modularity_meta.is_none()
+            && info.modularity_yaml.is_none(),
+        "modularity is not supported"
+    );
+    ensure!(
+        info.slsaprovenance != Some(true),
+        "slsaprovenance is not supported"
+    );
+    ensure!(info.obsgendiff.is_none(), "obsgendiff is not supported");
+    ensure!(
+        info.preinstallimage.is_none(),
+        "preinstallimage is not supported"
+    );
+    ensure!(
+        info.image_types.is_empty()
+            && info.container_paths.is_empty()
+            && info.containerannotation.is_none(),
+        "image mode is not supported"
+    );
+    if let Some(error) = info.error.as_deref().filter(|error| !error.is_empty()) {
+        bail!("buildinfo reports an error: {error}");
+    }
+    ensure!(
+        info.build_dependencies.len() <= MAX_OBJECTS - 2,
+        "too many native build dependencies"
+    );
+    let mut names = HashSet::with_capacity(info.build_dependencies.len());
+    for dep in &info.build_dependencies {
+        let name = dep
+            .name
+            .as_deref()
+            .context("build dependency has no name")?;
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with("__sysroot__")
+                && !name.contains(['/', ':', '\\'])
+                && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+            "invalid build dependency name {name:?}"
+        );
+        ensure!(names.insert(name), "duplicate build dependency name");
+        ensure!(dep.hdrmd5.is_some(), "build dependency lacks a header MD5");
+        ensure!(
+            dep.repoarch
+                .as_ref()
+                .is_none_or(|arch| arch.as_str() != "src"),
+            "additional source dependencies are not supported"
+        );
+        let binary = dep.binary.as_ref().map(|binary| binary.as_str());
+        ensure!(
+            binary.is_none_or(|name| crate::inputs::matches_binary_suffix(plan.dependencies, name)),
+            "build dependency has the wrong native package format"
+        );
+        let dep_arch = dependency_arch(dep, name, binary, format)?;
+        ensure!(
+            dep_arch.is_none_or(|value| {
+                !matches!(value, "src" | "nosrc")
+                    && match format {
+                        v1::RecipeFormat::Debian => value == "all" || value == debian_arch(arch),
+                        v1::RecipeFormat::Arch => value == "any" || value == arch,
+                        v1::RecipeFormat::Alpine => value == "noarch" || value == arch,
+                        _ => true,
+                    }
+            }),
+            "build dependency has an unsupported native architecture"
+        );
+        ensure!(
+            dep.noinstall != Some(true)
+                || ![dep.preinstall, dep.vminstall, dep.runscripts].contains(&Some(true)),
+            "noinstall dependency requests native bootstrap"
+        );
+    }
+    options(info, &plan.config, arch, format)?;
+    Ok(())
+}
+
+fn native_format(plan: &BuildPlan<'_>, arch: &str) -> Result<v1::RecipeFormat> {
+    let info = plan.info;
+    ensure!(
+        info.arch
+            .as_ref()
+            .is_some_and(|target| target.as_str() == arch)
+            && info.crossarch.is_none()
+            && info
+                .hostarch
+                .as_ref()
+                .is_none_or(|host| host.as_str() == arch),
+        "native build requires the trusted native architecture"
+    );
+    let format = recipe_format(plan.name).context("unsupported native recipe filename")?;
+    ensure!(
+        matches!(
+            effective_engine(plan.dependencies, &plan.config),
+            None | Some(b"build")
+        ) && (format != v1::RecipeFormat::Arch
+            || plan.config.buildengine.as_deref().is_none_or(|name| {
+                matches!(name.as_slice(), b"" | b"0" | b"UNDEFINED" | b"build")
+            })),
+        "unsupported native build engine; use the default build engine"
+    );
+    Ok(format)
+}
+
 /// Pack one verified server assignment into an immutable, sector-aligned disk and a Start frame.
 pub(crate) fn build(
     root: &Path,
@@ -62,45 +194,8 @@ pub(crate) fn build(
 ) -> Result<NativeInputs> {
     check_cancellation(run.2)?;
     let info = plan.info;
-    let arch = info
-        .arch
-        .as_ref()
-        .context("buildinfo has no target architecture")?
-        .as_str();
-    ensure!(
-        arch == profile.architecture
-            && info.crossarch.is_none()
-            && info
-                .hostarch
-                .as_ref()
-                .is_none_or(|host| host.as_str() == arch),
-        "native build requires the trusted native architecture"
-    );
-    let format = recipe_format(plan.name).context("unsupported native recipe filename")?;
-    let (kind, binary_type): (_, &[u8]) = match format {
-        v1::RecipeFormat::Rpm => (RecipeType::Spec, b"rpm"),
-        v1::RecipeFormat::Debian => (RecipeType::Dsc, b"deb"),
-        v1::RecipeFormat::Arch => (RecipeType::Arch, b"arch"),
-        v1::RecipeFormat::Alpine => (RecipeType::Apk, b"apk"),
-        _ => bail!("unsupported native recipe format"),
-    };
-    ensure!(
-        plan.kind == kind
-            && plan.dependencies == kind
-            && (plan.config.binarytype == "UNDEFINED"
-                || plan.config.binarytype.as_slice() == binary_type),
-        "build requires an unsupported native package format"
-    );
-    ensure!(
-        matches!(
-            effective_engine(plan.kind, &plan.config),
-            None | Some(b"build")
-        ) && (format != v1::RecipeFormat::Arch
-            || plan.config.buildengine.as_deref().is_none_or(|name| {
-                matches!(name.as_slice(), b"" | b"0" | b"UNDEFINED" | b"build")
-            })),
-        "build requires an unsupported native engine"
-    );
+    let arch = profile.architecture.as_str();
+    let format = native_format(plan, arch)?;
     let mut options = options(info, &plan.config, arch, format)?;
     if plan.mode.is_followup() {
         options.baselibs = Some(false);
@@ -109,7 +204,7 @@ pub(crate) fn build(
         let binary = dep.binary.as_ref().map(|value| value.as_str());
         ensure!(
             binary.map_or(format == v1::RecipeFormat::Rpm, |binary| {
-                crate::inputs::matches_binary_suffix(kind, binary)
+                crate::inputs::matches_binary_suffix(plan.dependencies, binary)
             }),
             "verified dependency has the wrong native package format"
         );
@@ -130,10 +225,7 @@ pub(crate) fn build(
             "native runner does not support project certificate or pesign requests for this build"
         );
     }
-    let expanded_config = info
-        .config
-        .as_deref()
-        .context("missing expanded project configuration")?;
+    let expanded_config = plan.effective_config();
     let mut project_sources = [None; 2];
     for ((role, name, conflicts, needed, bytes), entry) in [
         (
@@ -243,7 +335,7 @@ pub(crate) fn build(
             }),
         });
     }
-    let expanded_config_object_id = pack.bytes(expanded_config.as_bytes())?;
+    let expanded_config_object_id = pack.bytes(&expanded_config)?;
     let mut dependencies = Vec::with_capacity(prepared.dependencies.len());
     for dep in &prepared.dependencies {
         let name = dep
@@ -407,20 +499,7 @@ fn dependency(
         .as_deref()
         .context("verified dependency has no name")?;
     let binary = dep.binary.as_ref().map(|binary| binary.as_str());
-    let arch = dep.arch.as_ref().map(|arch| arch.as_str());
-    let arch = if format == v1::RecipeFormat::Debian {
-        let file_arch = binary.and_then(|file| debian_file_arch(file, name));
-        let pinned_arch = arch.map(debian_arch);
-        ensure!(
-            pinned_arch
-                .zip(file_arch)
-                .is_none_or(|(pin, actual)| pin == actual),
-            "verified Debian dependency filename conflicts with the buildinfo architecture"
-        );
-        pinned_arch.or(file_arch)
-    } else {
-        arch
-    };
+    let arch = dependency_arch(dep, name, binary, format)?;
     let (package, flavor) = dep.package.as_ref().map_or((None, None), |name| {
         let (package, flavor) = split_package(name.as_str());
         (Some(package.to_owned()), flavor.map(str::to_owned))
@@ -475,6 +554,27 @@ fn dependency(
     })
 }
 
+fn dependency_arch<'a>(
+    dep: &'a BuildDependency,
+    name: &str,
+    binary: Option<&'a str>,
+    format: v1::RecipeFormat,
+) -> Result<Option<&'a str>> {
+    let arch = dep.arch.as_ref().map(|arch| arch.as_str());
+    if format != v1::RecipeFormat::Debian {
+        return Ok(arch);
+    }
+    let file_arch = binary.and_then(|file| debian_file_arch(file, name));
+    let pinned_arch = arch.map(debian_arch);
+    ensure!(
+        pinned_arch
+            .zip(file_arch)
+            .is_none_or(|(pin, actual)| pin == actual),
+        "verified Debian dependency filename conflicts with the buildinfo architecture"
+    );
+    Ok(pinned_arch.or(file_arch))
+}
+
 fn debian_file_arch<'a>(binary: &'a str, package: &str) -> Option<&'a str> {
     let rest = binary
         .strip_suffix(".deb")?
@@ -508,8 +608,7 @@ fn install(dependencies: &[v1::Dependency], profile: &TrustedProfile) -> Result<
             }
         }
     }
-    // The legacy worker always emits all three directives, including empty ones.
-    // Omitting an empty runscripts list would inherit preinstall instead.
+    // An explicit empty runscripts list must not inherit preinstall.
     Ok(v1::InstallPlan {
         order_basis: v1::InstallOrderBasis::PackageMetadata.into(),
         bootstrap_profile: Some(v1::BootstrapProfile {
@@ -591,7 +690,7 @@ fn options(
                     || config.buildflag(engine_flag).is_none_or(|flag| {
                         matches!(flag.as_bytes(), b"" | b"0" | b"UNDEFINED" | b"build")
                     })),
-            "unsupported native non-RPM build options"
+            "unsupported native non-RPM build options or engine; use the default build engine"
         );
         return Ok(v1::BuildOptions {
             release: info.release.clone(),
@@ -843,7 +942,7 @@ impl<'a> ObjectDisk<'a> {
         let mut features = RecipeFeatures::default();
         while recipe.read_until(b'\n', &mut line)? != 0 {
             check_cancellation(self.cancellation)?;
-            std::str::from_utf8(&line).context("native RPM recipe is not UTF-8")?;
+            std::str::from_utf8(&line).context("native recipe is not UTF-8")?;
             features.inspect_line(&line)?;
             ensure!(
                 !features.needs_binaries,

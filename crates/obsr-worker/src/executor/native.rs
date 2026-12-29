@@ -5,7 +5,6 @@ pub(crate) mod boot;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,8 +18,7 @@ use obsr_builder::{
     driver::{Cancellation, RunRequest, RunResult},
     kvm::{self, VmBudget},
 };
-use obsr_buildrecipe::recipe::RecipeType;
-use obsr_model::xml::{self, BuildInfo};
+use obsr_model::xml::BuildInfo;
 use obsr_proto::{
     builder::v1::{self as wire, Outcome, Phase, StopReason, envelope::Body},
     worker::v1::{BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
@@ -28,9 +26,8 @@ use obsr_proto::{
 use tokio::sync::watch;
 
 use super::{
-    BuildClock, BuildDrain, BuildPlan, BuildResult, args, native_inputs,
+    BuildClock, BuildDrain, BuildPlan, BuildResult, log, native_inputs,
     pesign::{Mode, RECIPE as PESIGN_SPEC, is_passthrough_rpm, repackage_filter},
-    process,
     result_metadata::{Metadata, ObsStatistics},
 };
 use crate::{
@@ -69,40 +66,6 @@ pub(crate) fn load(config: &WorkerConfig) -> Result<Option<TrustedProfile>> {
     Ok(Some(profile))
 }
 
-pub(crate) fn supports(buildinfo: &[u8], architecture: &str, allow_pesign: bool) -> bool {
-    let Some(info) = std::str::from_utf8(buildinfo)
-        .ok()
-        .and_then(|bytes| xml::from_str::<BuildInfo>(bytes).ok())
-    else {
-        return false;
-    };
-    let mode = match (
-        info.followupfile.as_ref().map(|file| file.as_str()),
-        info.followupsteps,
-    ) {
-        (None, None | Some(0)) => Mode::Normal,
-        (Some(PESIGN_SPEC), Some(1)) if allow_pesign => Mode::Followup,
-        _ => return false,
-    };
-    info.arch
-        .as_ref()
-        .is_some_and(|arch| arch.as_str() == architecture)
-        && info
-            .hostarch
-            .as_ref()
-            .is_none_or(|arch| arch.as_str() == architecture)
-        && info.crossarch.is_none()
-        && BuildPlan::with_mode(&info, mode).is_ok_and(|plan| {
-            plan.kind == RecipeType::Spec
-                && plan.dependencies == RecipeType::Spec
-                && matches!(plan.config.binarytype.as_slice(), b"UNDEFINED" | b"rpm")
-                && matches!(
-                    args::effective_engine(plan.kind, &plan.config),
-                    None | Some(b"build")
-                )
-        })
-}
-
 pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
     u64::from(config.input_mib) * MIB
 }
@@ -111,7 +74,7 @@ pub(crate) fn memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 
     host_memory_overhead(config, native) + u64::from(native.guest_reserved_mib) * MIB
 }
 
-pub(crate) fn host_memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
+fn host_memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
     u64::from(config.build.vm.overhead) * MIB + boot::memory_reservation(input_stage_cap(native))
 }
 
@@ -240,7 +203,7 @@ pub(crate) async fn execute(
     result
 }
 
-pub(crate) fn stop_reason(mode: CancelMode) -> Option<StopReason> {
+fn stop_reason(mode: CancelMode) -> Option<StopReason> {
     match mode {
         CancelMode::Unspecified => None,
         CancelMode::Discard => Some(StopReason::LeaseExpired),
@@ -258,7 +221,7 @@ async fn failure(root: &Path, error: anyhow::Error, settlement: boot::Settlement
         drain = settlement.retain_reason.is_some(),
         "native KVM attempt failed"
     );
-    if let Err(log_error) = process::note(root, &diagnostic[..end]).await {
+    if let Err(log_error) = log::note(root, &diagnostic[..end]).await {
         tracing::warn!(%log_error, "could not write native KVM diagnostic");
     }
     let drain = match settlement.retain_reason {
@@ -347,9 +310,9 @@ fn build(
         .context(CgroupSetup)?
         .create(attempt.slot, Some(cpu_limit), Some(host_memory))
         .context(CgroupSetup)?;
-    let mut log = OpenOptions::new()
-        .append(true)
-        .open(attempt.root.join(".build.log"))?;
+    let mut log = log::open_append(&attempt.root).inspect_err(|_| {
+        observed.log_failed = true;
+    })?;
     let mut log_error = None;
     let request = RunRequest {
         run_id: &run_id,
@@ -370,13 +333,10 @@ fn build(
         |objects, spec| {
             let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
             if attempt.info.check == Some(false)
-                && !(crate::recipe_checks::accepted_native_boot(
+                && !crate::recipe_checks::accepted_native_boot(
                     runtime,
                     &selected.identity().composition_sha256,
-                ) && runtime
-                    .resources
-                    .check_native_launch(&attempt.info, attempt.grant.as_ref())
-                    .context(RecipeChecksUnavailable)?)
+                )
             {
                 return Err(RecipeChecksUnavailable.into());
             }
@@ -414,7 +374,7 @@ fn build(
     Ok((attempt, result))
 }
 
-pub(crate) fn read_counter(path: &Path) -> Option<u64> {
+fn read_counter(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path)
         .ok()?
         .trim_ascii()
@@ -431,8 +391,8 @@ pub(crate) fn fs_allowance(native: &NativeKvm, max_log: u64) -> Option<u64> {
         .filter(|&bytes| bytes >= MIB)
 }
 
-/// Derive the same guest and VM limits for both primary builds and replays.
-pub(crate) fn limits(
+/// Derive the guest and VM limits from the admitted resources.
+fn limits(
     config: &WorkerConfig,
     native: &NativeKvm,
     info: &BuildInfo,
@@ -584,7 +544,7 @@ async fn collect(mut attempt: Attempt, run: RunResult) -> Result<BuildResult> {
             attempt.identity.job_id,
             attempt.clock,
         )?
-        .write(&attempt.root, &mut result, &mut ObsStatistics::default())
+        .write(&attempt.root, &mut result, &ObsStatistics::default())
         .await?;
     } else if outcome == JobOutcome::Failed && !report.unmet_dynamic_requirements.is_empty() {
         let bytes = generated(&report.unmet_dynamic_requirements)?;
@@ -644,7 +604,7 @@ fn verify_followup_rpms(
     Ok(())
 }
 
-pub(crate) fn metadata<'a>(
+fn metadata<'a>(
     plan: &BuildPlan<'a>,
     inputs: &'a PreparedInputs,
     (hostarch, workerid): (&'a str, &'a str),
@@ -692,13 +652,6 @@ struct Observed {
     guest_started: bool,
 }
 
-/// Untrusted guest measurements for private shadow evidence only.
-#[derive(Default)]
-pub(crate) struct GuestObservations {
-    memory_bytes: Option<u64>,
-    root_bytes: Option<u64>,
-}
-
 impl Observed {
     fn publication_telemetry(&self) -> Option<ResourceTelemetry> {
         self.oom_kills.map(|oom_kills| ResourceTelemetry {
@@ -708,56 +661,9 @@ impl Observed {
     }
 }
 
-impl GuestObservations {
-    pub(crate) fn event(&mut self, body: &Body) {
-        if let Body::Sample(sample) = body {
-            self.memory_bytes = self.memory_bytes.max(sample.memory_peak_bytes);
-            self.root_bytes = self.root_bytes.max(sample.root_used_peak_bytes);
-        }
-    }
-
-    pub(crate) fn peaks(&self) -> (Option<u64>, Option<u64>) {
-        (self.memory_bytes, self.root_bytes)
-    }
-
-    pub(crate) fn statistics(&self) -> ObsStatistics {
-        ObsStatistics::from_sample(Some(&ResourceTelemetry {
-            disk_peak_bytes: self.root_bytes,
-            memory_peak_bytes: self.memory_bytes,
-            ..Default::default()
-        }))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn native_rpm_is_limited_to_the_native_architecture() {
-        const BUILDINFO: &str = "<buildinfo><arch>x86_64</arch><file>patch.spec</file><config>Type: spec</config></buildinfo>";
-        assert!(supports(BUILDINFO.as_bytes(), "x86_64", false));
-        for arch in ["aarch64", "s390x", "ppc64le"] {
-            assert!(!supports(BUILDINFO.as_bytes(), arch, false));
-        }
-        let non_rpm = BUILDINFO
-            .replace("patch.spec", "patch.dsc")
-            .replace("Type: spec", "Type: dsc");
-        assert!(!supports(non_rpm.as_bytes(), "x86_64", true));
-        let followup = BUILDINFO.replace(
-            "</buildinfo>",
-            "<followupfile>pesign-repackage.spec</followupfile><followupsteps>1</followupsteps></buildinfo>",
-        );
-        assert!(!supports(followup.as_bytes(), "x86_64", false));
-        assert!(supports(followup.as_bytes(), "x86_64", true));
-        for invalid in [
-            followup.replace("pesign-repackage.spec", "other.spec"),
-            followup.replace(">1<", ">2<"),
-            followup.replace("Type: spec", "Type: spec\nBinarytype: deb"),
-        ] {
-            assert!(!supports(invalid.as_bytes(), "x86_64", true));
-        }
-    }
 
     #[test]
     fn followup_rejects_wrong_inventory_or_rpm_digests() -> Result<()> {
@@ -827,17 +733,6 @@ mod tests {
         );
         assert!(generated(&["x".repeat(GENERATED_MAX_BYTES)]).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn disconnect_keeps_the_last_guest_measurement_without_inventing_a_final_value() {
-        let mut observed = GuestObservations::default();
-        observed.event(&Body::Sample(wire::Sample {
-            memory_peak_bytes: Some(900),
-            ..Default::default()
-        }));
-        observed.event(&Body::Sample(wire::Sample::default()));
-        assert_eq!(observed.peaks(), (Some(900), None));
     }
 
     #[test]

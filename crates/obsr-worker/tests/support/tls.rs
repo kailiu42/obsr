@@ -19,16 +19,16 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
-pub(super) struct Pki {
-    pub(super) ca: String,
-    pub(super) client_cert: String,
-    pub(super) client_key: String,
+pub(crate) struct Pki {
+    pub(crate) ca: String,
+    pub(crate) client_cert: String,
+    pub(crate) client_key: String,
     server: Identity,
     acceptor: TlsAcceptor,
 }
 
 impl Pki {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut ca = CertificateParams::default();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];

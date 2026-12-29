@@ -1,9 +1,0 @@
-zlib /jobs/0/.pkgs/zlib-2.x86_64.rpm
-bash /jobs/0/.pkgs/bash-1.x86_64.rpm
-python /jobs/0/.pkgs/python_3_amd64.deb
-product /jobs/0/.pkgs/product-2-any.pkg.tar.zst
-preinstall: zlib bash product
-vminstall: bash product
-runscripts: zlib product
-noinstall: python
-installonly: bash product

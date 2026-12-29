@@ -394,8 +394,9 @@ worker:
     storage:
       trusted_origins: []
     build:
-      # Supported backends: kvm for production, podman for development and end-to-end testing.
       vm_type: kvm
+      # Guest boot inputs are frozen by the build project, not mounted from the host.
+      native_kvm: {}
 podWorker:
   enabled: false
   # One pinned obsr-pod-worker image, used by the controller and every Job phase.
@@ -414,7 +415,7 @@ podWorker:
     certKey: tls.crt
     keyKey: tls.key
   scratch:
-    # Required only for native; contains ca.crt and identity.pem.
+    # Required when enabled; contains ca.crt and identity.pem.
     existingSecret: ""
   config:
     worker:
@@ -429,20 +430,18 @@ podWorker:
     build:
       vm_type: kube
     # All three dimensions are required when enabled: CPU in millicores,
-    # memory and ephemeral-storage in MiB, including the executor overhead.
+    # memory and disk in MiB, including scratch volumes and ephemeral storage.
     capacity: {}
     kubernetes:
       namespace: ""
       owner: ""
-      # Set to an installed Kata RuntimeClass; omit for Kubernetes userns.
-      runtime_class: ""
-      # Required for userns; if set, must be the shipped bounded profile.
+      # Required for certified userns; omit for certified Kata.
       apparmor_profile: ""
       storage_ip: ""
       storage_hostname: ""
       node_selector: {}
       disk_overhead_mib: 4096
-      # Set to a certified native profile (see docs/k3s-pod-worker.md) to opt in.
+      # Required when enabled; use a certified profile (see docs/k3s-pod-worker.md).
       native: null
 planner:
   enabled: false

@@ -8,27 +8,17 @@
 //! Every attempt packs this RPM into frozen VMinstall; the worker reads no
 //! host boot files. `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
 //!
-//! The worker compare tests also require a disposable root runner with
-//! `/usr/bin/build`, two CPUs, 8 GiB of usable RAM and
-//! 5 GiB of free temporary storage. `OBSR_NATIVE_KVM_CGROUP` must name a
-//! dedicated writable cgroup v2 directory with `cpu` and `memory` enabled in
-//! its `cgroup.subtree_control`; each worker gets a separate child.
+//! The daemon tests also require writable cgroup v2 delegation
+//! (`OBSR_NATIVE_KVM_CGROUP`) with `cpu` and `memory` enabled in
+//! `cgroup.subtree_control`; each worker gets a separate child. Allow at
+//! least two CPUs, 5 GiB of usable RAM and 6 GiB of free temporary storage.
+//! `rpm2cpio` and `cpio` are used to extract the locked patch source RPM.
 //!
 //! From the workspace root, prepare shared replay inputs and then run:
 //! ```text
 //! bash crates/obsr-builder/tests/fixtures/leap_patch/prepare.sh /tmp/obsr-leap-patch
-//! while read -r digest name epoch version rel arch; do
-//!   file="$name-$version-$rel.$arch.rpm"
-//!   repo=https://download.opensuse.org/distribution/leap/16.0/repo/oss
-//!   if [ "$name" = build-mkbaselibs ]; then
-//!     repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1
-//!   fi
-//!   curl -fLSs "$repo/$arch/$file" \
-//!     -o "/tmp/obsr-leap-patch/$file" &&
-//!   printf '%s  %s\n' "$digest" "/tmp/obsr-leap-patch/$file" | sha256sum -c - || exit 1
-//! done < crates/obsr-worker/tests/fixtures/legacy-kvm-rpms.lock
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
-//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture --test-threads=1 --skip buildtime_services
+//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture --skip buildtime_services
 //! ```
 //! For `buildtime_services_replay`, also prepare the independent service
 //! fixture and set `OBSR_BUILDTIME_FIXTURE`. Only that test requires host
@@ -48,10 +38,9 @@
 mod buildtime;
 #[path = "../../obsr-builder/tests/fixtures/leap_patch/support.rs"]
 mod fixture;
-#[expect(
+#[allow(
     dead_code,
-    unused_imports,
-    reason = "the TLS harness is shared with worker_tls"
+    reason = "this target uses only the native RPM parts of the shared TLS harness"
 )]
 #[path = "support/native_kvm.rs"]
 mod support;
@@ -555,27 +544,6 @@ impl FrozenBoot {
             File::open(object_path)?,
         ))
     }
-
-    fn comparison_plan(&self) -> Result<BootPlan> {
-        let mut fixture = Fixture::prepare(true)?;
-        let profile = kvm::trusted_profile();
-        let run_id = "native-kvm-comparison-pin";
-        let spec = fixture.spec(run_id, execution_profile(&profile), true, |recipe| {
-            Cow::Borrowed(recipe)
-        })?;
-        let (start, objects) = self.freeze(&fixture, spec, &profile)?;
-        let spec =
-            obsr_builder::core::validate(&start, run_id, &profile, objects.metadata()?.len())?;
-        Ok(BootPlan::select(
-            &spec,
-            &objects,
-            BOOT_GRANT,
-            &Cancellation::default(),
-            None,
-            AGENT,
-            true,
-        )?)
-    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -589,8 +557,8 @@ async fn worker_build_checks_project_public_key_from_tls_gateway() -> Result<()>
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn worker_compare_rpm_publishes_only_obs_build() -> Result<()> {
-    support::check_rpm_compare(&FrozenBoot::load()?).await
+async fn worker_publishes_native_rpm_once() -> Result<()> {
+    support::check_native_rpm(&FrozenBoot::load()?).await
 }
 
 fn buildtime_services_replay() -> Result<()> {
@@ -838,8 +806,8 @@ fn main() -> Result<()> {
             worker_build_checks_project_public_key_from_tls_gateway,
         ),
         (
-            "worker_compare_rpm_publishes_only_obs_build",
-            worker_compare_rpm_publishes_only_obs_build,
+            "worker_publishes_native_rpm_once",
+            worker_publishes_native_rpm_once,
         ),
         ("buildtime_services_replay", buildtime_services_replay),
         (

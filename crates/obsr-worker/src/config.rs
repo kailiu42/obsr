@@ -35,7 +35,6 @@ pub(crate) struct WorkerConfig {
     pub(crate) cache: Cache,
     pub(crate) capacity: Option<Capacity>,
     pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
-    pub(crate) rollout: Option<crate::rollout::Config>,
     /// Protected JSON record of real failed/enabled, skipped, and passed/enabled
     /// worker acceptance runs for one immutable native profile (§8, RFC-0009).
     pub(crate) recipe_check_acceptance: Option<PathBuf>,
@@ -79,9 +78,6 @@ pub(crate) struct Worker {
     #[serde(default = "one")]
     #[schemars(range(min = 1))]
     pub(crate) jobs: u32,
-    #[serde(default = "one")]
-    #[schemars(range(min = 1))]
-    pub(crate) threads: u32,
     /// How long to let builds finish after receiving a shutdown signal.
     #[serde(default = "seconds::<300>", with = "duration_text")]
     #[schemars(with = "String")]
@@ -146,9 +142,7 @@ struct Retry {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Build {
-    /// Absolute path to the executable, required for local obs-build execution.
-    pub(crate) obs_build: Option<PathBuf>,
-    /// Absolute path for disposable build roots, without whitespace or shell globs.
+    /// Absolute path for disposable build roots.
     pub(crate) root_dir: PathBuf,
     pub(crate) vm_type: VmType,
     /// Maximum logfile size, in bytes.
@@ -166,7 +160,7 @@ pub(crate) struct Build {
     pub(crate) kill_grace: Duration,
     #[serde(default)]
     pub(crate) vm: Vm,
-    /// Run RPM builds with project-supplied KVM boot inputs.
+    /// Required for non-Yocto KVM workers; uses project-supplied boot inputs.
     pub(crate) native_kvm: Option<NativeKvm>,
 }
 
@@ -214,11 +208,8 @@ pub(crate) struct Vm {
     pub(crate) memory: u32,
     /// VM disk size in MiB.
     pub(crate) disk: u32,
-    /// VM swap in MiB; the swap image also carries KVM build results.
-    pub(crate) swap: u32,
     /// Reserved host memory per KVM build in MiB.
     pub(crate) overhead: u32,
-    pub(crate) filesystem: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -308,9 +299,7 @@ impl Default for Vm {
         Self {
             memory: 2048,
             disk: 16 * 1024,
-            swap: 1024,
             overhead: 512,
-            filesystem: "ext4".to_owned(),
         }
     }
 }
@@ -358,6 +347,40 @@ impl WorkerConfig {
                 }
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
+                } if field == "rollout" && expected.contains(&"gateway") => Cow::Borrowed(
+                    "rollout was removed; remove it and configure a native executor",
+                ),
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
+                } if field == "obs_build" && expected.contains(&"vm_type") => Cow::Borrowed(
+                    "build.obs_build was removed; remove it and configure build.native_kvm or kubernetes.native for package builds",
+                ),
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
+                } if matches!(field.as_str(), "swap" | "filesystem")
+                    && expected.contains(&"overhead") =>
+                {
+                    Cow::Owned(format!(
+                        "build.vm.{field} was removed; delete this setting (native builds do not use a swap result device)"
+                    ))
+                }
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
+                } if field == "threads" && expected.contains(&"hostarch") => Cow::Borrowed(
+                    "worker.threads was removed; remove it and use worker.jobs to size builds",
+                ),
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
+                } if field == "runtime_class" && expected.contains(&"storage_hostname") => {
+                    Cow::Borrowed(
+                        "kubernetes.runtime_class was removed; select the runtime in kubernetes.native.runtime",
+                    )
+                }
+                serde_saphyr::Error::SerdeMissingField {
+                    field: "native", ..
+                } => Cow::Borrowed("Kubernetes package workers require kubernetes.native"),
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
                 } if expected.contains(&"input_mib")
                     && matches!(
                         field.as_str(),
@@ -394,18 +417,6 @@ impl WorkerConfig {
         if let Some(path) = &self.recipe_check_acceptance {
             absolute_path("recipe_check_acceptance", path)?;
         }
-        // obs-build expands derived paths such as the build root and logfile unquoted.
-        ensure!(
-            !self
-                .build
-                .root_dir
-                .as_os_str()
-                .as_encoded_bytes()
-                .iter()
-                .any(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'[' | b'?' | b'*')),
-            "build.root_dir must not contain ASCII whitespace or shell glob characters"
-        );
-
         for (field, value) in [
             ("worker.id", self.worker.id.as_str()),
             ("worker.pool", &self.worker.pool),
@@ -472,11 +483,15 @@ impl WorkerConfig {
             ensure!(
                 matches!(self.build.vm_type, VmType::Podman | VmType::Kvm)
                     && self.kubernetes.is_none()
-                    && self.build.native_kvm.is_none()
-                    && self.rollout.is_none(),
+                    && self.build.native_kvm.is_none(),
                 "yocto requires a dedicated KVM or rootless Podman worker"
             );
             yocto.validate(self.build.vm_type)?;
+        } else {
+            ensure!(
+                self.build.vm_type != VmType::Podman,
+                "build.vm_type: podman is only supported for Yocto; use native KVM or Kubernetes for package builds"
+            );
         }
         if let Some(capacity) = &self.capacity {
             ensure!(
@@ -499,7 +514,6 @@ impl WorkerConfig {
         for (field, count) in [
             ("worker.slots", self.worker.slots),
             ("worker.jobs", self.worker.jobs),
-            ("worker.threads", self.worker.threads),
         ] {
             ensure!(count > 0, "{field} must be positive");
         }
@@ -535,19 +549,14 @@ impl WorkerConfig {
             "build.logsizelimit must be positive"
         );
         if self.build.vm_type == VmType::Kvm && self.yocto.is_none() {
+            ensure!(
+                self.build.native_kvm.is_some(),
+                "KVM package workers require build.native_kvm (use {{}} for defaults)"
+            );
             let vm = &self.build.vm;
             ensure!(
-                vm.memory > 0 && vm.disk > 0 && vm.swap > 0,
-                "build.vm memory, disk, and swap must be positive for KVM"
-            );
-            ensure!(
-                vm.filesystem
-                    .starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                    && vm
-                        .filesystem
-                        .bytes()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-'),
-                "build.vm.filesystem must be a filesystem name"
+                vm.memory > 0 && vm.disk > 0,
+                "build.vm memory and disk must be positive for KVM"
             );
         }
         if let Some(native) = &self.build.native_kvm {
@@ -579,10 +588,6 @@ impl WorkerConfig {
                 "build.native_kvm requires 0 < disk_low_percent < disk_high_percent < 100"
             );
         }
-        if let Some(rollout) = &self.rollout {
-            rollout.validate(self)?;
-        }
-
         let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
         ensure!(
             gateway_path.is_empty() || gateway_path == "/",
@@ -605,10 +610,6 @@ impl WorkerConfig {
                     "Kubernetes requires explicit CPU, memory and disk capacity"
                 );
                 kube.validate(&self.storage.trusted_origins)?;
-                ensure!(
-                    kube.native.is_none(),
-                    "native Kubernetes production execution is closed pending independent Pod rollout evidence"
-                );
             }
             (None, VmType::Kube) => bail!("Kubernetes workers require a kubernetes section"),
             (Some(_), _) => bail!("the kubernetes section requires build.vm_type: kube"),
@@ -645,13 +646,6 @@ impl WorkerConfig {
                     .with_context(|| format!("invalid {field}"))?;
             }
         }
-        if self.kubernetes.is_none() && self.yocto.is_none() && !self.native_only() {
-            let executable = regular_file("build.obs_build", self.build.obs_build()?)?;
-            ensure!(
-                executable.permissions().mode() & 0o111 != 0,
-                "build.obs_build must be executable"
-            );
-        }
         let root = prospective_directory("build.root_dir", &self.build.root_dir)?;
         let cache = prospective_directory("cache.dir", &self.cache.dir)?;
         ensure!(
@@ -659,11 +653,6 @@ impl WorkerConfig {
             "build.root_dir and cache.dir must be separate, non-overlapping directories"
         );
         Ok(())
-    }
-
-    /// A native-only worker never invokes the legacy obs-build executor.
-    pub(crate) fn native_only(&self) -> bool {
-        self.build.native_kvm.is_some() && self.rollout.is_none()
     }
 
     /// Returns storage trust settings that can be passed to a build Pod.
@@ -706,14 +695,6 @@ impl WorkerConfig {
             builder = builder.client_identity_pem(pem);
         }
         builder.build().context("configuring storage TLS")
-    }
-}
-
-impl Build {
-    pub(crate) fn obs_build(&self) -> Result<&Path> {
-        self.obs_build
-            .as_deref()
-            .context("build.obs_build is required for local obs-build execution")
     }
 }
 
@@ -931,7 +912,7 @@ worker: {id: worker-1, pool: default, hostarch: x86_64, shutdown_grace: '1m 250m
 gateway: {url: 'https://gateway.example'}
 oidc: {issuer: 'https://idp.example/realms/obsr', client_id: worker, client_secret_file: /secret}
 storage: {trusted_origins: ['https://storage.example']}
-build: {obs_build: /usr/bin/build, root_dir: /var/lib/obsr-worker/roots, vm_type: podman}
+build: {root_dir: /var/lib/obsr-worker/roots, vm_type: kvm, native_kvm: {}}
 cache: {dir: /var/cache/obsr-worker}
 "#;
 
@@ -981,7 +962,7 @@ cache: {dir: /var/cache/obsr-worker}
         for unsupported in ["chroot", "lxc", "qemu", "RECOGNIZABLE_SECRET"] {
             fs::write(
                 &path,
-                YAML.replace("vm_type: podman", &format!("vm_type: {unsupported}")),
+                YAML.replace("vm_type: kvm", &format!("vm_type: {unsupported}")),
             )?;
             let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
             assert!(error.contains("at line 6, column "), "{error}");
@@ -994,7 +975,7 @@ cache: {dir: /var/cache/obsr-worker}
 
         let aliased = YAML
             .replace("pool: default", "pool: &backend chroot")
-            .replace("vm_type: podman", "vm_type: *backend");
+            .replace("vm_type: kvm", "vm_type: *backend");
         fs::write(&path, aliased)?;
         let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
         assert!(
@@ -1006,35 +987,83 @@ cache: {dir: /var/cache/obsr-worker}
     }
 
     #[test]
-    fn supported_backends_parse() -> Result<()> {
-        assert_eq!(WorkerConfig::parse(YAML)?.build.vm_type, VmType::Podman);
-        let kvm = YAML.replace("vm_type: podman", "vm_type: kvm");
-        assert_eq!(WorkerConfig::parse(&kvm)?.build.vm_type, VmType::Kvm);
+    fn package_workers_cannot_fall_back_to_legacy_backends() -> Result<()> {
+        let kvm = WorkerConfig::parse(&YAML.replace(", native_kvm: {}", ""))?;
+        assert!(
+            kvm.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("require build.native_kvm")
+        );
+        let podman =
+            WorkerConfig::parse(&YAML.replace("vm_type: kvm, native_kvm: {}", "vm_type: podman"))?;
+        assert!(
+            podman
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("only supported for Yocto")
+        );
         Ok(())
     }
 
     #[test]
-    fn native_only_does_not_need_a_local_obs_build_installation() -> Result<()> {
+    fn kubernetes_requires_native_settings() {
+        let yaml = format!(
+            r#"{}
+kubernetes:
+  namespace: obsr-build-native
+  owner: worker-1
+  image: registry.example/worker@sha256:{:0>64}
+  storage_ip: 192.0.2.1
+  storage_hostname: storage.example
+  node_selector: {{}}
+"#,
+            YAML.replace("vm_type: kvm, native_kvm: {}", "vm_type: kube"),
+            "a",
+        );
+        let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
+        assert!(error.contains("require kubernetes.native"), "{error}");
+        let error = WorkerConfig::parse(&format!("{yaml}  runtime_class: RECOGNIZABLE_VALUE"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kubernetes.native.runtime"), "{error}");
+        assert!(!error.contains("RECOGNIZABLE_VALUE"), "{error}");
+    }
+
+    #[test]
+    fn dedicated_yocto_workers_do_not_require_native_kvm() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let secret = dir.path().join("secret");
         fs::write(&secret, b"test-secret")?;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        let base = YAML.replace("obs_build: /usr/bin/build, ", "");
-        let native = base.replace("vm_type: podman}", "vm_type: kvm, native_kvm: {}}");
-        let legacy = base.replace("vm_type: podman}", "vm_type: kvm}");
-        for (yaml, wants_legacy) in [(native, false), (legacy, true)] {
+        for (backend, image) in [
+            ("kvm", "manifest: /var/lib/obsr-yocto/scarthgap.json"),
+            ("podman", "image: localhost/obsr-yocto-scarthgap"),
+        ] {
+            let yaml = format!(
+                r#"{}
+yocto:
+  workspace_dir: /var/lib/obsr-yocto/workspaces
+  cache_dir: /var/lib/obsr-yocto/cache
+  cachestore_url: https://cache.example
+  trusted_origins: ['https://source.example']
+  executors:
+    scarthgap:
+      digest: sha256:{:0>64}
+      {image}
+"#,
+                YAML.replace(
+                    "vm_type: kvm, native_kvm: {}",
+                    &format!("vm_type: {backend}")
+                ),
+                "a",
+            );
             let mut config = WorkerConfig::parse(&yaml)?;
             config.oidc.client_secret_file = secret.clone();
             config.build.root_dir = dir.path().join("roots");
             config.cache.dir = dir.path().join("cache");
-            if wants_legacy {
-                let error = config.validate().unwrap_err().to_string();
-                assert!(error.contains("build.obs_build is required"), "{error}");
-            } else {
-                config.validate()?;
-                config.build.obs_build = Some(dir.path().join("not-installed"));
-                config.validate()?;
-            }
+            config.validate()?;
         }
         Ok(())
     }
@@ -1054,7 +1083,7 @@ cache: {dir: /var/cache/obsr-worker}
         };
 
         // Non-KVM with native_kvm is rejected.
-        let non_kvm = YAML.replace("vm_type: podman}", "vm_type: podman, native_kvm: {}}");
+        let non_kvm = YAML.replace("vm_type: kvm", "vm_type: kube");
         assert!(
             prepare(&non_kvm)?
                 .validate()
@@ -1079,10 +1108,7 @@ cache: {dir: /var/cache/obsr-worker}
             "disk_high_percent: 75",
             "disk_high_percent: 74",
         ] {
-            let yaml = YAML.replace(
-                "vm_type: podman}",
-                &format!("vm_type: kvm, native_kvm: {{{bad}}}}}"),
-            );
+            let yaml = YAML.replace("native_kvm: {}", &format!("native_kvm: {{{bad}}}"));
             assert!(prepare(&yaml)?.validate().is_err(), "accepted {bad}");
         }
 
@@ -1092,11 +1118,11 @@ cache: {dir: /var/cache/obsr-worker}
         let fs_mib = 10u32;
         let exact_log = u64::from(fs_mib) * mib - (u64::from(max_files) * 4096 + 2 * mib) - mib;
         let base_yaml = YAML.replace(
-            "vm_type: podman}",
+            "native_kvm: {}",
             &format!(
-                "vm_type: kvm, logsizelimit: {exact_log}, native_kvm: {{\
+                "logsizelimit: {exact_log}, native_kvm: {{\
                  root_overcommit_ratio: 4, disk_low_percent: 98, disk_high_percent: 99, \
-                 filesystem_mib: {fs_mib}, max_output_files: {max_files}}}}}"
+                 filesystem_mib: {fs_mib}, max_output_files: {max_files}}}"
             ),
         );
         prepare(&base_yaml)?.validate()?;
@@ -1117,7 +1143,36 @@ cache: {dir: /var/cache/obsr-worker}
     }
 
     #[test]
-    fn legacy_kvm_keys_report_migration_error_without_echoing_input() {
+    fn retired_settings_report_migration_errors_without_echoing_input() {
+        for (from, to, retired) in [
+            ("build:", "rollout: RECOGNIZABLE_VALUE\nbuild:", "rollout"),
+            (
+                "build: {",
+                "build: {obs_build: RECOGNIZABLE_VALUE, ",
+                "build.obs_build",
+            ),
+            (
+                "build: {",
+                "build: {vm: {swap: RECOGNIZABLE_VALUE}, ",
+                "build.vm.swap",
+            ),
+            (
+                "build: {",
+                "build: {vm: {filesystem: RECOGNIZABLE_VALUE}, ",
+                "build.vm.filesystem",
+            ),
+            (
+                "worker: {",
+                "worker: {threads: RECOGNIZABLE_VALUE, ",
+                "worker.threads",
+            ),
+        ] {
+            let error = WorkerConfig::parse(&YAML.replace(from, to))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("{retired} was removed")), "{error}");
+            assert!(!error.contains("RECOGNIZABLE_VALUE"), "{error}");
+        }
         for field in [
             "policy",
             "trusted_pool",
@@ -1131,8 +1186,8 @@ cache: {dir: /var/cache/obsr-worker}
             "public_key_file",
         ] {
             let yaml = YAML.replace(
-                "vm_type: podman}",
-                &format!("vm_type: kvm, native_kvm: {{{field}: RECOGNIZABLE_VALUE}}}}"),
+                "native_kvm: {}",
+                &format!("native_kvm: {{{field}: RECOGNIZABLE_VALUE}}"),
             );
             let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
             assert!(
@@ -1183,23 +1238,6 @@ cache: {dir: /var/cache/obsr-worker}
     }
 
     #[test]
-    fn startup_rejects_root_paths_that_obs_build_would_split_or_expand() -> Result<()> {
-        let mut config = WorkerConfig::parse(YAML)?;
-        for path in [
-            "/build roots",
-            "/build\troots",
-            "/build/*",
-            "/build/r?",
-            "/build/[ab]",
-        ] {
-            config.build.root_dir = path.into();
-            let error = config.validate().unwrap_err().to_string();
-            assert!(error.contains("shell glob characters"), "{path:?}: {error}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn startup_rejects_bad_tls_origins_and_incomplete_mtls() -> Result<()> {
         let mut config = WorkerConfig::parse(YAML)?;
         config.storage.trusted_origins[0] = "https://storage.example/path".to_owned();
@@ -1231,13 +1269,9 @@ cache: {dir: /var/cache/obsr-worker}
         let dir = tempfile::tempdir()?;
         let mut config = WorkerConfig::parse(YAML)?;
         let secret = dir.path().join("secret");
-        let executable = dir.path().join("build");
         fs::write(&secret, b"test-secret")?;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o640))?;
-        fs::write(&executable, b"#!/bin/sh\n")?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         config.oidc.client_secret_file = secret.clone();
-        config.build.obs_build = Some(executable);
         config.build.root_dir = dir.path().join("roots");
         config.cache.dir = dir.path().join("cache");
         assert!(format!("{:#}", config.validate().unwrap_err()).contains("mode 0600"));

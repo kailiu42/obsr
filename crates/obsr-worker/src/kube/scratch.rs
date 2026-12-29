@@ -24,6 +24,7 @@ use url::{Host, Url};
 
 use super::{Kubernetes, dns_label, state, uid};
 
+// The admission marker identifies the native engine, not the recipe format.
 pub(crate) const CAPABILITY: &str = "native-rpm";
 pub(super) const NAMESPACE: &str = "obsr-scratch-builds";
 const API: &str = "/v1/reservations";

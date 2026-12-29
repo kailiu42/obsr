@@ -9,7 +9,7 @@ mod state;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs, io,
     net::IpAddr,
     path::PathBuf,
@@ -42,12 +42,11 @@ pub(crate) struct Kubernetes {
     pub(crate) namespace: String,
     pub(crate) owner: String,
     pub(crate) image: String,
-    pub(crate) runtime_class: Option<String>,
     pub(crate) apparmor_profile: Option<String>,
     pub(crate) storage_ip: IpAddr,
     pub(crate) storage_hostname: String,
     pub(crate) node_selector: BTreeMap<String, String>,
-    pub(crate) native: Option<NativePod>,
+    pub(crate) native: NativePod,
     #[serde(default = "disk_reserve")]
     pub(crate) disk_overhead_mib: u64,
 }
@@ -67,28 +66,13 @@ fn dns_label(value: &str) -> bool {
 
 impl Kubernetes {
     pub(crate) fn is_kata(&self) -> bool {
-        self.runtime_class.is_some()
-            || self
-                .native
-                .as_ref()
-                .is_some_and(|native| native.runtime == obsr_scratch::admission::KATA_RUNTIME)
+        self.native.runtime == obsr_scratch::admission::KATA_RUNTIME
     }
 
     pub(crate) fn validate(&self, origins: &[String]) -> Result<()> {
         ensure!(
             dns_label(&self.namespace) && dns_label(&self.owner),
             "invalid Kubernetes namespace or owner label"
-        );
-        ensure!(
-            self.runtime_class.as_deref().is_none_or(|runtime| {
-                dns_label(runtime)
-                    && !matches!(
-                        runtime,
-                        obsr_scratch::admission::USERNS_RUNTIME
-                            | obsr_scratch::admission::KATA_RUNTIME
-                    )
-            }),
-            "invalid Kubernetes RuntimeClass"
         );
         ensure!(
             self.is_kata() || self.apparmor_profile.is_some(),
@@ -100,13 +84,11 @@ impl Kubernetes {
                 .is_none_or(|name| name == "obsr-pod-build"),
             "Kubernetes AppArmor profile must be obsr-pod-build"
         );
-        if let Some(native) = &self.native {
-            ensure!(
-                self.namespace == scratch::NAMESPACE && self.runtime_class.is_none(),
-                "native scratch requires the dedicated namespace and runtime setting"
-            );
-            native.validate()?;
-        }
+        ensure!(
+            self.namespace == scratch::NAMESPACE,
+            "native scratch requires the dedicated namespace"
+        );
+        self.native.validate()?;
         let Some((repository, digest)) = self.image.rsplit_once("@sha256:") else {
             bail!("Kubernetes build image must be pinned by SHA-256 digest");
         };
@@ -125,11 +107,9 @@ impl Kubernetes {
         );
         ensure!(
             (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead_mib)
-                && self.native.as_ref().is_none_or(|native| {
-                    (self.disk_overhead_mib * crate::resources::MIB)
-                        .checked_add(native.disk_overhead(None))
-                        .is_some_and(|bytes| bytes < i64::MAX as u64)
-                }),
+                && (self.disk_overhead_mib * crate::resources::MIB)
+                    .checked_add(self.native.disk_overhead(None))
+                    .is_some_and(|bytes| bytes < i64::MAX as u64),
             "invalid Kubernetes disk reserve"
         );
         ensure!(
@@ -157,8 +137,8 @@ pub(crate) struct Controller {
     client: Client,
     cfg: Kubernetes,
     root: PathBuf,
-    scratch: Option<scratch::Scratch>,
-    _scratch_writer: Option<fs::File>,
+    scratch: scratch::Scratch,
+    _scratch_writer: fs::File,
     native_quarantined: AtomicBool,
 }
 
@@ -174,6 +154,15 @@ impl Controller {
     }
 
     async fn with_client(cfg: &Kubernetes, build_root: PathBuf, client: Client) -> Result<Self> {
+        Self::with_broker(cfg, build_root, client, scratch::Scratch::new(&cfg.native)?).await
+    }
+
+    async fn with_broker(
+        cfg: &Kubernetes,
+        build_root: PathBuf,
+        client: Client,
+        scratch: scratch::Scratch,
+    ) -> Result<Self> {
         let version = client.get("/version").await?;
         let major = version["major"]
             .as_str()
@@ -196,7 +185,7 @@ impl Controller {
             }
             Err(error) => return Err(error.into()),
         }
-        let scratch_writer = if cfg.native.is_some() {
+        let scratch_writer = {
             use std::os::unix::fs::OpenOptionsExt as _;
             let writer = fs::OpenOptions::new()
                 .read(true)
@@ -208,15 +197,13 @@ impl Controller {
             writer
                 .try_lock()
                 .context("another controller owns the native scratch state")?;
-            Some(writer)
-        } else {
-            None
+            writer
         };
         Ok(Self {
             client,
             cfg: cfg.clone(),
             root,
-            scratch: cfg.native.as_ref().map(scratch::Scratch::new).transpose()?,
+            scratch,
             _scratch_writer: scratch_writer,
             native_quarantined: AtomicBool::new(false),
         })
@@ -227,12 +214,12 @@ impl Controller {
     }
 
     pub(crate) fn recipe_check_profile(&self) -> Option<(&str, &str, &str)> {
-        let native = self
-            .cfg
-            .native
-            .as_ref()
-            .filter(|_| !self.native_quarantined())?;
-        Some((&native.runtime, &native.profile_digest, &self.cfg.image))
+        let native = &self.cfg.native;
+        (!self.native_quarantined()).then_some((
+            &native.runtime,
+            &native.profile_digest,
+            &self.cfg.image,
+        ))
     }
 
     fn quarantine_native(
@@ -273,7 +260,7 @@ impl Controller {
                 "Kubernetes build admission policy is not enforced"
             );
         }
-        if self.cfg.native.is_some() {
+        {
             let webhook = self
                 .client
                 .get(&format!(
@@ -327,64 +314,26 @@ impl Controller {
                         ]),
                 "native scratch workload NetworkPolicy differs from the pinned boundary"
             );
-            return Ok(());
         }
-        let base = format!(
-            "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
-            self.cfg.namespace
-        );
-        let deny = self
-            .client
-            .get(&format!("{base}/obsr-build-default-deny"))
-            .await
-            .context("missing Kubernetes build default-deny policy")?;
-        let storage = self
-            .client
-            .get(&format!("{base}/obsr-build-storage"))
-            .await
-            .context("missing Kubernetes build storage policy")?;
-        let deny = &deny["spec"];
-        let storage = &storage["spec"];
-        let cidr = format!("{}/32", self.cfg.storage_ip);
-        let empty = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
-        ensure!(
-            deny["podSelector"] == json!({})
-                && deny["policyTypes"] == json!(["Ingress", "Egress"])
-                && empty(&deny["ingress"])
-                && empty(&deny["egress"])
-                && storage["podSelector"] == json!({"matchLabels":manifest::labels(&self.cfg)})
-                && storage["policyTypes"] == json!(["Egress"])
-                && storage["egress"]
-                    == json!([{"to":[{"ipBlock":{"cidr":cidr}}], "ports":[{"port":443,"protocol":"TCP"}]}]),
-            "Kubernetes build NetworkPolicy does not match the pinned storage boundary"
-        );
         Ok(())
     }
 
     pub(crate) async fn overhead(&self) -> Result<ResourceVector> {
-        let native = self.cfg.native.as_ref();
-        let Some(class) = native
-            .map(|cfg| &cfg.runtime)
-            .or(self.cfg.runtime_class.as_ref())
-        else {
-            return Ok(ResourceVector::default());
-        };
+        let runtime = &self.cfg.native.runtime;
         let class = self
             .client
-            .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{class}"))
+            .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{runtime}"))
             .await?;
-        if let Some(native) = native {
+        ensure!(
+            class["handler"] == *runtime,
+            "invalid scratch RuntimeClass handler"
+        );
+        if !self.cfg.is_kata() {
             ensure!(
-                class["handler"] == native.runtime,
-                "invalid scratch RuntimeClass handler"
+                class["overhead"]["podFixed"].is_null(),
+                "unexpected userns RuntimeClass overhead"
             );
-            if !self.cfg.is_kata() {
-                ensure!(
-                    class["overhead"]["podFixed"].is_null(),
-                    "unexpected userns RuntimeClass overhead"
-                );
-                return Ok(ResourceVector::default());
-            }
+            return Ok(ResourceVector::default());
         }
         let fixed = &class["overhead"]["podFixed"];
         let memory_bytes = quantity(
@@ -406,40 +355,6 @@ impl Controller {
         })
     }
 
-    pub(crate) async fn preflight(&self) -> Result<()> {
-        if self.scratch.is_some() {
-            return self.native_preflight().await;
-        }
-        self.delete_job(PREFLIGHT_JOB).await?;
-        let deadline = Instant::now() + Duration::from_secs(150);
-        self.wait_removed(PREFLIGHT_JOB, deadline).await?;
-        let job = self
-            .create("jobs", PREFLIGHT_JOB, &manifest::preflight(&self.cfg))
-            .await?;
-        let result = async {
-            loop {
-                if let Some(pod) = self.pod(PREFLIGHT_JOB, uid(&job)?).await? {
-                    match monitor::classify(&pod).outcome {
-                        monitor::Outcome::Succeeded => return Ok(()),
-                        monitor::Outcome::Running
-                        | monitor::Outcome::Unschedulable
-                        | monitor::Outcome::ImagePull => {}
-                        _ => bail!("Kubernetes build node preflight failed"),
-                    }
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "Kubernetes build node preflight timed out"
-                );
-                time::sleep(POLL).await;
-            }
-        }
-        .await;
-        let deleted = self.delete_job(PREFLIGHT_JOB).await;
-        result?;
-        deleted
-    }
-
     pub(crate) fn slot_root(&self, slot: u32) -> PathBuf {
         self.root.join(slot.to_string())
     }
@@ -447,7 +362,7 @@ impl Controller {
     pub(crate) fn initialize(&self, slot: u32, assign: &AssignJob) -> Result<()> {
         ensure!(
             !self.native_quarantined(),
-            "native RPM profile is quarantined"
+            "native Pod profile is quarantined"
         );
         state::initialize(&self.slot_root(slot), assign)
     }
@@ -478,7 +393,7 @@ impl Controller {
 
     pub(crate) async fn recover(&self) -> Result<Vec<(u32, AssignJob, bool)>> {
         let mut slots = Vec::new();
-        let mut active = HashSet::new();
+        let mut active = HashMap::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -491,17 +406,18 @@ impl Controller {
             );
             let assign = state::load_assignment(&entry.path())?;
             let progress = state::Progress::load(&entry.path())?;
-            let current = job_name(assign.job_id, assign.attempt, progress.round);
-            if let Some(attempt) = scratch::Attempt::load(&entry.path())? {
+            let current = job_name(assign.job_id, assign.attempt);
+            let attempt = scratch::Attempt::load(&entry.path())?;
+            if let Some(attempt) = &attempt {
                 ensure!(
-                    self.cfg
-                        .native
-                        .as_ref()
-                        .is_some_and(|cfg| cfg.matches(&self.cfg, &attempt, &current)),
+                    self.cfg.native.matches(&self.cfg, attempt, &current),
                     "durable scratch attempt no longer matches the configured platform"
                 );
             }
-            active.insert(current);
+            ensure!(
+                active.insert(current, attempt).is_none(),
+                "duplicate durable Kubernetes execution"
+            );
             slots.push((index, assign, progress.started));
         }
         let selector = format!("{OWNER}={}", self.cfg.owner);
@@ -515,13 +431,14 @@ impl Controller {
             .await?
         {
             let name = name(&job)?;
-            if !active.contains(name) {
-                ensure!(
-                    self.scratch.is_none() && !scratch_job(&job),
-                    "owned scratch Job has no durable reservation intent; reconcile on its original node"
-                );
-                self.delete_job(name).await?;
-            }
+            self.own(&job, name)?;
+            let attempt = active.get(name).and_then(Option::as_ref).context(
+                "owned Job has no durable reservation intent; reconcile on its original node",
+            )?;
+            ensure!(
+                attempt.owns_job(&job)?,
+                "owned Job does not match its scratch reservation"
+            );
         }
         slots.sort_unstable_by_key(|(slot, _, _)| *slot);
         Ok(slots)
@@ -600,17 +517,6 @@ impl Controller {
         Ok(pods.pop())
     }
 
-    async fn delete_job(&self, name: &str) -> Result<()> {
-        let Some(job) = self.get("jobs", name).await? else {
-            return Ok(());
-        };
-        ensure!(
-            !scratch_job(&job),
-            "refusing to delete a native Job before scratch revoke"
-        );
-        self.delete_job_uid(name, uid(&job)?).await
-    }
-
     async fn delete_job_uid(&self, name: &str, uid: &str) -> Result<()> {
         let options = json!({"propagationPolicy":"Foreground", "preconditions":{"uid":uid}});
         match self
@@ -640,7 +546,7 @@ impl Controller {
         Ok(())
     }
 
-    async fn native_preflight(&self) -> Result<()> {
+    pub(crate) async fn preflight(&self) -> Result<()> {
         let (profile, broker) = self.native();
         // A previous shutdown may have left erasure outstanding. Complete
         // terminal cleanup before asking the broker to reserve canary capacity.
@@ -660,7 +566,7 @@ impl Controller {
                 && (state::terminal(&path)? || attempt.request.expiry.0 <= state::now())
             {
                 let assignment = state::load_assignment(&path)?;
-                self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt, 0))
+                self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt))
                     .await?;
             }
         }
@@ -694,7 +600,6 @@ impl Controller {
             let unreserved = manifest::native_preflight(
                 &self.cfg,
                 &obsr_scratch::protocol::Id::new_random().to_string(),
-                &profile.node_name,
             );
             ensure!(
                 matches!(
@@ -717,7 +622,7 @@ impl Controller {
                 .create(
                     "jobs",
                     name,
-                    &manifest::native_preflight(&self.cfg, &reservation, &profile.node_name),
+                    &manifest::native_preflight(&self.cfg, &reservation),
                 )
                 .await?;
             self.register_scratch(&root, &mut attempt, &job).await?;
@@ -751,15 +656,7 @@ impl Controller {
     }
 
     fn native(&self) -> (&NativePod, &scratch::Scratch) {
-        (
-            self.cfg
-                .native
-                .as_ref()
-                .expect("native scratch uses a configured profile"),
-            self.scratch
-                .as_ref()
-                .expect("native scratch uses a configured broker"),
-        )
+        (&self.cfg.native, &self.scratch)
     }
 
     async fn native_node(&self, profile: &NativePod) -> Result<Value> {
@@ -829,16 +726,11 @@ impl Controller {
             );
             return Ok(());
         };
-        let profile = self
-            .cfg
-            .native
-            .as_ref()
-            .context("cannot retire scratch without original platform configuration")?;
+        let (profile, broker) = self.native();
         ensure!(
             profile.matches(&self.cfg, &attempt, name),
             "cannot retire scratch on a different platform or Job"
         );
-        let broker = self.native().1;
         if attempt.id.is_none() {
             // A cancelled or lost reserve reply is not proof that nothing was allocated.
             match broker.reserve(&attempt.request).await {
@@ -888,22 +780,10 @@ impl Controller {
     }
 }
 
-fn scratch_job(job: &Value) -> bool {
-    let pod = &job["spec"]["template"]["spec"];
-    matches!(
-        pod["runtimeClassName"].as_str(),
-        Some(obsr_scratch::admission::USERNS_RUNTIME | obsr_scratch::admission::KATA_RUNTIME)
-    ) || pod["volumes"].as_array().is_some_and(|volumes| {
-        volumes
-            .iter()
-            .any(|volume| volume["csi"]["driver"] == obsr_scratch::csi::DRIVER_NAME)
-    })
-}
-
 use std::os::unix::fs::DirBuilderExt as _;
 
-fn job_name(job: u64, attempt: u32, round: u8) -> String {
-    format!("obsrb-{job:x}-{attempt:x}-{round}")
+fn job_name(job: u64, attempt: u32) -> String {
+    format!("obsrb-{job:x}-{attempt:x}-0")
 }
 
 fn name(object: &Value) -> Result<&str> {

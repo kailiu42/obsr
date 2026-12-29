@@ -681,7 +681,19 @@
         "privileged": { "type": "boolean" },
         "config": {
           "type": "object",
+          "not": { "required": ["rollout"] },
           "properties": {
+            "worker": { "not": { "required": ["threads"] } },
+            "build": {
+              "type": "object",
+              "required": ["vm_type", "native_kvm"],
+              "properties": {
+                "vm_type": { "const": "kvm" },
+                "native_kvm": { "type": "object" },
+                "obs_build": false,
+                "vm": { "properties": { "swap": false, "filesystem": false } }
+              }
+            },
             "capacity": {
               "type": "object",
               "additionalProperties": false,
@@ -789,7 +801,17 @@
           "type": "object",
           "required": ["build", "kubernetes", "capacity", "gateway", "oidc", "storage"],
           "properties": {
-            "build": { "required": ["vm_type"], "properties": { "vm_type": { "const": "kube" } } },
+            "build": {
+              "required": ["vm_type"],
+              "properties": {
+                "vm_type": { "const": "kube" },
+                "obs_build": false,
+                "native_kvm": false,
+                "vm": { "properties": { "swap": false, "filesystem": false } }
+              }
+            },
+            "rollout": false,
+            "worker": { "not": { "required": ["threads"] } },
             "capacity": {
               "type": "object",
               "additionalProperties": false,
@@ -806,7 +828,6 @@
               "properties": {
                 "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
                 "owner": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
-                "runtime_class": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
                 "apparmor_profile": { "enum": ["", "obsr-pod-build"] },
                 "storage_ip": { "$ref": "#/$defs/optionalIpv4" },
                 "storage_hostname": { "$ref": "#/$defs/optionalReference" },
@@ -862,12 +883,15 @@
         "properties": {
           "image": { "required": ["digest"] },
           "oidc": { "properties": { "existingSecret": { "minLength": 1 } } },
+          "scratch": { "properties": { "existingSecret": { "minLength": 1 } } },
           "config": {
             "properties": {
               "capacity": { "required": ["cpu_millis", "memory", "disk"] },
               "kubernetes": {
+                "required": ["native"],
                 "properties": {
-                  "namespace": { "minLength": 1 },
+                  "namespace": { "const": "obsr-scratch-builds" },
+                  "native": { "type": "object" },
                   "owner": { "minLength": 1 },
                   "storage_ip": { "minLength": 1 },
                   "storage_hostname": { "pattern": "^([a-z0-9-]+\\.)+[a-z][a-z0-9-]*$" },

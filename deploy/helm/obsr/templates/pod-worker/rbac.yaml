@@ -35,11 +35,7 @@ rules:
     verbs: [patch]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
-    {{- if $kube.native }}
     resourceNames: [obsr-scratch-builds]
-    {{- else }}
-    resourceNames: [obsr-build-default-deny, obsr-build-storage]
-    {{- end }}
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -68,22 +64,18 @@ rules:
       - {{ printf "%s-%s" $clusterName $kind }}
       {{- end }}
     verbs: [get]
-  {{- with (get ($kube.native | default dict) "runtime" | default $kube.runtime_class) }}
   - apiGroups: [node.k8s.io]
     resources: [runtimeclasses]
-    resourceNames: [{{ . | quote }}]
+    resourceNames: [{{ $kube.native.runtime | quote }}]
     verbs: [get]
-  {{- end }}
-  {{- with $kube.native }}
   - apiGroups: [""]
     resources: [nodes]
-    resourceNames: [{{ .node_name | quote }}]
+    resourceNames: [{{ $kube.native.node_name | quote }}]
     verbs: [get]
   - apiGroups: [admissionregistration.k8s.io]
     resources: [validatingwebhookconfigurations]
     resourceNames: [obsr-scratch-native]
     verbs: [get]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

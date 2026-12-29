@@ -246,35 +246,14 @@ struct Gateway {
 }
 
 pub(crate) struct GatewayServer {
-    pub(super) url: String,
+    pub(crate) url: String,
     sessions: mpsc::UnboundedReceiver<Session>,
     journal: Arc<Mutex<Journal>>,
     task: JoinHandle<()>,
 }
 
 impl GatewayServer {
-    pub(super) async fn start(pki: &Pki, idp: Credentials, store: &StoreServer) -> Self {
-        Self::start_with_project_inputs(pki, idp, store, ProjectServices::default()).await
-    }
-
-    pub(super) async fn start_with_project_certificate(
-        pki: &Pki,
-        idp: Credentials,
-        store: &StoreServer,
-    ) -> Self {
-        Self::start_with_project_inputs(
-            pki,
-            idp,
-            store,
-            ProjectServices {
-                certificate: true,
-                public_key: false,
-            },
-        )
-        .await
-    }
-
-    pub(super) async fn start_with_project_inputs(
+    pub(crate) async fn start_with_project_inputs(
         pki: &Pki,
         idp: Credentials,
         store: &StoreServer,
@@ -401,7 +380,7 @@ impl GatewayServer {
             .clone()
     }
 
-    pub(super) fn use_input_url(&self, url: String) {
+    pub(crate) fn use_input_url(&self, url: String) {
         self.journal
             .lock()
             .expect("gateway journal")
@@ -686,8 +665,8 @@ impl WorkerGateway for Gateway {
         &self,
         request: Request<BeginUploadRequest>,
     ) -> Result<Response<BeginUploadResponse>, Status> {
-        let job = request.get_ref().job_id;
-        self.authorize_job(&request, job)
+        let BeginUploadRequest { job_id, attempt } = *request.get_ref();
+        self.authorize_job(&request, job_id)
             .ok_or_else(|| Status::unauthenticated("invalid upload credentials"))?;
         let expires_at = {
             let mut journal = self.journal.lock().expect("gateway journal");
@@ -702,7 +681,7 @@ impl WorkerGateway for Gateway {
             }
         };
         Ok(Response::new(BeginUploadResponse {
-            upload_url: format!("{}/upload/{job}/1", self.upload_origin),
+            upload_url: format!("{}/upload/{job_id}/{attempt}", self.upload_origin),
             max_chunk_bytes: self.upload_chunk,
             expires_at,
         }))

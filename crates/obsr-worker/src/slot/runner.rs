@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -24,15 +23,11 @@ use super::{
     state::{Effect, Event, Publication},
 };
 use crate::{
-    executor::{
-        self, BuildAttempt, BuildClock, BuildDrain, BuildPlan, BuildResult, Executor,
-        ObsBuildExecutor, native, pesign::Mode,
-    },
+    executor::{self, BuildClock, BuildDrain, BuildPlan, BuildResult, native, pesign::Mode},
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
     project_public_key::ProjectPublicKey,
     resources::Execution,
-    rollout::shadow,
     upload::{self, ResultKind},
 };
 
@@ -193,7 +188,6 @@ impl Job {
         &self,
         xml: Vec<u8>,
         stop: watch::Sender<CancelMode>,
-        sysrq: mpsc::Receiver<String>,
         events: mpsc::UnboundedSender<super::Event>,
     ) -> Disposition {
         if let Some(controller) = &self.runtime.kube {
@@ -235,31 +229,18 @@ impl Job {
             return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
         let mut mode = Mode::Normal;
-        let mut replay = None;
-        let result = self
-            .follow_build(xml, &stop, sysrq, &mut mode, &mut replay)
-            .await;
+        let result = self.follow_build(xml, &stop, &mut mode).await;
         let report = match result {
             Ok(mut result) => {
-                if self.execution == Execution::NativeKvm
-                    && (result.drain.is_some() || result.outcome == JobOutcome::Badhost)
-                {
-                    if let Err(error) = self.runtime.resources.stop_rollout() {
-                        tracing::error!(%error, "cannot fence rollout after native failure");
-                    }
-                    if result.drain.is_none() {
-                        result.drain =
-                            Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
-                    }
+                if result.outcome == JobOutcome::Badhost && result.drain.is_none() {
+                    result.drain = Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
                 }
                 match result.drain.take() {
                     Some(BuildDrain::RetainRoot(cause)) => {
                         self.drain_host(&events, cause);
                         // The tool may have left a VM running. Retain its control
                         // files for startup cleanup instead of deleting a live root.
-                        let report = self.publish_result(result, &[], mode).await;
-                        self.finish_shadow(replay, &events).await;
-                        return report;
+                        return self.publish_result(result, &[], mode).await;
                     }
                     Some(BuildDrain::ClearRoot(cause)) => self.drain_host(&events, cause),
                     None => {}
@@ -271,7 +252,6 @@ impl Job {
                 Err(Uncommitted::new("prepare", "fenced", None)),
             ),
         };
-        self.finish_shadow(replay, &events).await;
         self.clear_slot_root(&events).await;
         report
     }
@@ -378,14 +358,12 @@ impl Job {
         &self,
         xml: Vec<u8>,
         stop: &watch::Sender<CancelMode>,
-        sysrq: mpsc::Receiver<String>,
         mode: &mut Mode,
-        replay: &mut Option<shadow::Shadow>,
     ) -> Result<BuildResult, Superseded> {
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, stop);
         tokio::pin!(follow);
-        let build = self.build(xml, sysrq, mode, replay);
+        let build = self.build(xml, mode);
         tokio::pin!(build);
         tokio::select! {
             result = &mut build => {
@@ -412,25 +390,17 @@ impl Job {
         let mut result = BuildResult::empty(outcome);
         if let Err(error) = executor::note(&self.root, reason).await {
             result.outcome = JobOutcome::Badhost;
-            if self.execution == Execution::NativeKvm {
-                result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
-                    "build_log_persistence",
-                    error,
-                )));
-            }
+            result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
+                "build_log_persistence",
+                error,
+            )));
         }
         result
     }
 
-    async fn build(
-        &self,
-        bytes: Vec<u8>,
-        sysrq: mpsc::Receiver<String>,
-        mode: &mut Mode,
-        replay: &mut Option<shadow::Shadow>,
-    ) -> Result<BuildResult, Superseded> {
+    async fn build(&self, bytes: Vec<u8>, mode: &mut Mode) -> Result<BuildResult, Superseded> {
         let clock = BuildClock::start();
-        let Some(mut info) = std::str::from_utf8(&bytes)
+        let Some(info) = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| xml::from_str::<BuildInfo>(s).ok())
         else {
@@ -439,17 +409,11 @@ impl Job {
                 .await);
         };
         drop(bytes);
-        if self.shadow.is_some() && info.buildtime.is_none_or(|time| time == 0) {
-            info.buildtime = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs());
-        }
         let plan = match executor::validate(
             &self.runtime.config,
             &info,
             self.pesign_admitted,
-            self.execution,
+            Execution::NativeKvm,
         ) {
             Ok(plan) => plan,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
@@ -463,12 +427,10 @@ impl Job {
             let mut result = self
                 .failed(JobOutcome::Badhost, "cannot write build metadata")
                 .await;
-            if self.execution == Execution::NativeKvm {
-                result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
-                    "build_metadata_persistence",
-                    error,
-                )));
-            }
+            result.drain = Some(BuildDrain::ClearRoot(DrainCause::with_error(
+                "build_metadata_persistence",
+                error,
+            )));
             return Ok(result);
         }
         let mut cancel = self.cancel.clone();
@@ -488,172 +450,26 @@ impl Job {
             }
             Some(Ok(inputs)) => inputs,
         };
-        if self.execution == Execution::NativeKvm {
-            return Ok(native::execute(
-                native::Attempt {
-                    runtime: self.runtime.clone(),
-                    root: self.root.clone(),
-                    info,
-                    mode: *mode,
-                    inputs,
-                    identity: ServerIdentity {
-                        job_id: self.id,
-                        attempt: self.attempt,
-                        lease_generation: self.generation,
-                        lane: BuildLane::Primary as i32,
-                    },
-                    grant: self.grant,
-                    slot: self.slot,
-                    clock,
+        Ok(native::execute(
+            native::Attempt {
+                runtime: self.runtime.clone(),
+                root: self.root.clone(),
+                info,
+                mode: *mode,
+                inputs,
+                identity: ServerIdentity {
+                    job_id: self.id,
+                    attempt: self.attempt,
+                    lease_generation: self.generation,
+                    lane: BuildLane::Primary as i32,
                 },
-                self.cancel.clone(),
-            )
-            .await);
-        }
-        if self.shadow.is_some()
-            && !plan.mode.is_followup()
-            && !inputs.recipe.needs_project_certificate
-            && !inputs.sources.is_empty()
-        {
-            let prepared = Arc::new((info, inputs));
-            if let (Some(profile), Some(cgroups)) =
-                (&self.runtime.native_kvm, &self.runtime.cgroups)
-            {
-                let request = shadow::Request {
-                    slot: self.runtime.config.worker.slots + self.slot,
-                    root: self.root.clone(),
-                    inputs: prepared.clone(),
-                    identity: ServerIdentity {
-                        job_id: self.id,
-                        attempt: self.attempt,
-                        lease_generation: self.generation,
-                        lane: BuildLane::Shadow as i32,
-                    },
-                    grant: self.grant,
-                };
-                match shadow::start(
-                    &self.runtime.config,
-                    profile.clone(),
-                    cgroups.clone(),
-                    request,
-                    self.cancel.clone(),
-                ) {
-                    Ok(mut shadow) => {
-                        let _ = shadow.snapshot_ready().await;
-                        *replay = Some(shadow);
-                    }
-                    Err(_) => tracing::info!(
-                        job_id = self.id,
-                        attempt = self.attempt,
-                        "shadow replay unavailable"
-                    ),
-                }
-            }
-            let Ok((info, inputs)) = Arc::try_unwrap(prepared) else {
-                return Ok(self
-                    .failed(
-                        JobOutcome::Badhost,
-                        "shadow still holds primary input paths",
-                    )
-                    .await);
-            };
-            // `plan` borrows buildinfo; prepare it again after the snapshot
-            // has taken ownership of the original primary inputs.
-            return Ok(self.legacy(&info, inputs, clock, sysrq).await);
-        }
-        Ok(self.execute_legacy(&plan, inputs, clock, sysrq).await)
-    }
-
-    async fn legacy(
-        &self,
-        info: &BuildInfo,
-        inputs: inputs::PreparedInputs,
-        clock: BuildClock,
-        sysrq: mpsc::Receiver<String>,
-    ) -> BuildResult {
-        match executor::validate(
-            &self.runtime.config,
-            info,
-            self.pesign_admitted,
-            self.execution,
-        ) {
-            Ok(plan) => self.execute_legacy(&plan, inputs, clock, sysrq).await,
-            Err(error) => self.failed(JobOutcome::Failed, &error.to_string()).await,
-        }
-    }
-
-    async fn execute_legacy(
-        &self,
-        plan: &BuildPlan<'_>,
-        inputs: inputs::PreparedInputs,
-        clock: BuildClock,
-        sysrq: mpsc::Receiver<String>,
-    ) -> BuildResult {
-        match ObsBuildExecutor
-            .execute(
-                &self.runtime.config,
-                &self.root,
-                plan,
-                BuildAttempt {
-                    jobid: self.id,
-                    clock,
-                    inputs,
-                    grant: self.grant.as_ref(),
-                    cgroups: self.runtime.cgroups.as_deref(),
-                    slot: self.slot,
-                },
-                self.cancel.clone(),
-                sysrq,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                self.failed(JobOutcome::Badhost, "obs-build execution failed")
-                    .await
-            }
-        }
-    }
-
-    async fn finish_shadow(
-        &self,
-        replay: Option<shadow::Shadow>,
-        events: &mpsc::UnboundedSender<super::Event>,
-    ) {
-        let Some(replay) = replay else {
-            return;
-        };
-        match replay.finish().await {
-            Ok(evidence) => {
-                if let Some(comparison) = &self.shadow
-                    && let Err(error) = self.runtime.resources.capture(
-                        comparison,
-                        (self.id, self.attempt),
-                        &evidence,
-                    )
-                {
-                    tracing::warn!(job_id = self.id, attempt = self.attempt, %error, "shadow replay not covered: capture failed");
-                }
-                if let Err(error) = evidence.close().await {
-                    if let Err(fence_error) = self.runtime.resources.stop_rollout() {
-                        tracing::error!(%fence_error, "cannot fence rollout after shadow evidence cleanup failure");
-                    }
-                    self.drain_host(events, DrainCause::with_error("shadow_cleanup", error));
-                }
-            }
-            Err(shadow::ReplayFailure::Settled(error)) => tracing::warn!(
-                job_id = self.id,
-                attempt = self.attempt,
-                error = %format_args!("{error:#}"),
-                "shadow replay did not produce evidence"
-            ),
-            Err(shadow::ReplayFailure::RetainRoot(cause)) => {
-                if let Err(error) = self.runtime.resources.stop_rollout() {
-                    tracing::error!(%error, "cannot fence rollout after shadow cleanup failure");
-                }
-                self.drain_host(events, cause);
-            }
-        }
+                grant: self.grant,
+                slot: self.slot,
+                clock,
+            },
+            self.cancel.clone(),
+        )
+        .await)
     }
 
     async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, PrepareError> {
@@ -688,18 +504,14 @@ impl Job {
             }
         };
         let mut renewed = false;
-        let capture = self.runtime.config.build.native_kvm.as_ref().map_or(
-            inputs::Capture::Legacy,
-            |native| {
-                if self.execution == Execution::NativeKvm {
-                    inputs::Capture::Native(native::input_stage_cap(native))
-                } else if self.shadow.is_some() {
-                    inputs::Capture::Compare(native::input_stage_cap(native))
-                } else {
-                    inputs::Capture::Legacy
-                }
-            },
-        );
+        let profile = self
+            .runtime
+            .config
+            .build
+            .native_kvm
+            .as_ref()
+            .expect("validated native KVM config");
+        let input_cap = native::input_stage_cap(profile);
         let mut prepared = loop {
             self.connected().await.map_err(|_| {
                 PrepareError::new("input_connection", "input preparation lost its lease", None)
@@ -711,8 +523,7 @@ impl Job {
                 plan,
                 &resolved,
                 &self.cap,
-                capture,
-                self.grant.as_ref(),
+                input_cap,
             )
             .await
             {
@@ -731,28 +542,26 @@ impl Job {
                 Err(error) => return Err(PrepareError::input(&error)),
             }
         };
-        let native_followup = plan.mode.is_followup() && self.execution == Execution::NativeKvm;
-        if plan.mode.is_followup() || prepared.recipe.needs_project_certificate {
+        let followup = plan.mode.is_followup();
+        if followup || prepared.recipe.needs_project_certificate {
             let certificate = self.project_certificate(plan.mode).await?;
-            if plan.mode.is_followup() {
+            if followup {
                 executor::pesign::check_certificate(
                     &self.root.join(inputs::SOURCES).join(plan.name),
                     &certificate,
-                    native_followup,
                 )
                 .await
                 .map_err(|error| {
                     PrepareError::new("pesign_certificate", error.0, Some(JobOutcome::Failed))
                 })?;
-            }
-            if !native_followup {
+            } else {
                 prepared.project_certificate = Some(certificate);
             }
         }
         if prepared.recipe.needs_project_public_key {
             prepared.project_public_key = Some(self.project_public_key(plan.mode).await?);
         }
-        if plan.mode.is_followup() {
+        if followup {
             self.pesign_lease().await.map_err(|_| {
                 PrepareError::new(
                     "pesign_lease",

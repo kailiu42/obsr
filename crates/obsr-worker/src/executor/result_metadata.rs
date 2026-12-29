@@ -1,6 +1,5 @@
 //! Generate OBS result metadata outside the build's writable tree.
 
-use std::borrow::Cow;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -14,7 +13,7 @@ use obsr_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::worker::v1::{JobOutcome, ResourceTelemetry};
 use serde::Serialize;
 
-use super::{BuildResult, VmType};
+use super::BuildResult;
 use crate::resources::MIB;
 
 pub(crate) const BUILDENV: &str = "_buildenv";
@@ -89,7 +88,7 @@ impl<'a> Metadata<'a> {
         self,
         root: &Path,
         result: &mut BuildResult,
-        stats: &mut ObsStatistics,
+        stats: &ObsStatistics,
     ) -> Result<()> {
         let succeeded = match result.outcome {
             JobOutcome::Succeeded => true,
@@ -98,7 +97,7 @@ impl<'a> Metadata<'a> {
         };
         let times = self.clock.finish().context("reading worker build times")?;
         let buildenv = succeeded.then(|| self.buildenv_xml()).transpose()?;
-        let statistics = self.statistics().xml_at(times, stats)?;
+        let statistics = self.statistics_xml(times, stats)?;
 
         let dir = root.join(STAGED_METADATA);
         let (statistics, buildenv) = tokio::task::spawn_blocking(move || {
@@ -142,81 +141,31 @@ impl<'a> Metadata<'a> {
         .context("serializing worker build environment")
     }
 
-    /// Project only the fields required after the build has finished.
-    pub(crate) fn statistics(self) -> StatisticsMetadata<'a> {
-        StatisticsMetadata {
-            workerid: Cow::Borrowed(self.workerid),
-            hostarch: Cow::Borrowed(self.hostarch),
-            srcmd5: self.info.srcmd5.as_ref().map(Cow::Borrowed),
-            verifymd5: self.info.verifymd5.as_ref().map(Cow::Borrowed),
-            rev: self.info.rev.as_ref().map(Cow::Borrowed),
-            recipe: Cow::Borrowed(self.recipe),
-            readytime: self.info.readytime.or(self.info.legacy_readytime),
-            jobid: self.jobid,
-            clock: self.clock,
-        }
-    }
-}
-
-/// The small result-statistics projection, without paths or prepared inputs.
-pub(crate) struct StatisticsMetadata<'a> {
-    workerid: Cow<'a, str>,
-    hostarch: Cow<'a, str>,
-    srcmd5: Option<Cow<'a, SrcMd5>>,
-    verifymd5: Option<Cow<'a, SrcMd5>>,
-    rev: Option<Cow<'a, RevSpec>>,
-    recipe: Cow<'a, str>,
-    readytime: Option<u64>,
-    jobid: u64,
-    clock: BuildClock,
-}
-
-impl StatisticsMetadata<'_> {
-    pub(crate) fn into_owned(self) -> StatisticsMetadata<'static> {
-        StatisticsMetadata {
-            workerid: Cow::Owned(self.workerid.into_owned()),
-            hostarch: Cow::Owned(self.hostarch.into_owned()),
-            srcmd5: self.srcmd5.map(|value| Cow::Owned(value.into_owned())),
-            verifymd5: self.verifymd5.map(|value| Cow::Owned(value.into_owned())),
-            rev: self.rev.map(|value| Cow::Owned(value.into_owned())),
-            recipe: Cow::Owned(self.recipe.into_owned()),
-            readytime: self.readytime,
-            jobid: self.jobid,
-            clock: self.clock,
-        }
-    }
-
-    pub(crate) fn xml(&self, stats: &mut ObsStatistics) -> Result<String> {
-        let times = self.clock.finish().context("reading worker build times")?;
-        self.xml_at(times, stats)
-    }
-
-    fn xml_at(&self, times: BuildTimes, stats: &mut ObsStatistics) -> Result<String> {
-        stats.times.total = Phase::seconds(times.elapsed);
-        let usage = DiskUsage {
-            size: stats.disk_size.map(Measurement::megabytes),
-            io_requests: stats.requests.and_then(|sum| u64::try_from(sum).ok()),
-            io_sectors: stats.sectors.and_then(|sum| u64::try_from(sum).ok()),
-        };
-        let disk =
-            (usage.size.is_some() || usage.io_requests.is_some() || usage.io_sectors.is_some())
-                .then_some(Resource { usage });
+    fn statistics_xml(&self, times: BuildTimes, stats: &ObsStatistics) -> Result<String> {
+        let info = self.info;
 
         xml::to_string(&BuildStatistics {
-            disk,
-            memory: stats.memory_size.map(|size| Resource {
-                usage: MemoryUsage {
+            disk: stats.disk_size.map(|size| Resource {
+                usage: Usage {
                     size: Measurement::megabytes(size),
                 },
             }),
-            times: &stats.times,
+            memory: stats.memory_size.map(|size| Resource {
+                usage: Usage {
+                    size: Measurement::megabytes(size),
+                },
+            }),
+            times: PhaseTimes {
+                total: Phase::seconds(times.elapsed),
+                main: stats.main_seconds.map(Phase::seconds),
+            },
             info: ResultInfo {
-                workerid: &self.workerid,
-                hostarch: &self.hostarch,
-                srcmd5: self.srcmd5.as_deref(),
-                verifymd5: self.verifymd5.as_deref(),
-                rev: self.rev.as_deref(),
-                file: &self.recipe,
+                workerid: self.workerid,
+                hostarch: self.hostarch,
+                srcmd5: info.srcmd5.as_ref(),
+                verifymd5: info.verifymd5.as_ref(),
+                rev: info.rev.as_ref(),
+                file: self.recipe,
                 buildtype: match RecipeType::from_recipe_name(self.recipe.as_bytes()) {
                     Some(RecipeType::Spec) => Some("spec"),
                     Some(RecipeType::Dsc) => Some("dsc"),
@@ -224,7 +173,7 @@ impl StatisticsMetadata<'_> {
                     Some(RecipeType::Apk) => Some("apk"),
                     _ => None,
                 },
-                readytime: self.readytime,
+                readytime: info.readytime.or(info.legacy_readytime),
                 starttime: times.start,
                 endtime: times.end,
                 jobid: self.jobid,
@@ -286,10 +235,10 @@ struct BuildEnvironment<'a> {
 #[serde(rename = "buildstatistics")]
 struct BuildStatistics<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    disk: Option<Resource<DiskUsage>>,
+    disk: Option<Resource>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    memory: Option<Resource<MemoryUsage>>,
-    times: &'a PhaseTimes,
+    memory: Option<Resource>,
+    times: PhaseTimes,
     info: ResultInfo<'a>,
 }
 
@@ -315,22 +264,12 @@ struct ResultInfo<'a> {
 }
 
 #[derive(Serialize)]
-struct Resource<T> {
-    usage: T,
+struct Resource {
+    usage: Usage,
 }
 
 #[derive(Serialize)]
-struct DiskUsage {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size: Option<Measurement>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    io_requests: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    io_sectors: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct MemoryUsage {
+struct Usage {
     size: Measurement,
 }
 
@@ -353,12 +292,6 @@ struct Phase {
     time: Measurement,
 }
 
-impl Default for Phase {
-    fn default() -> Self {
-        Self::seconds(0)
-    }
-}
-
 impl Phase {
     fn seconds(value: u64) -> Self {
         Self {
@@ -367,35 +300,18 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 struct PhaseTimes {
     total: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
-    preinstall: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    install: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     main: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    postchecks: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rpmlint: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    buildcmp: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deltarpms: Option<Phase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cpusteal: Option<Phase>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ObsStatistics {
-    pub(super) disk_size: Option<u64>,
-    pub(super) memory_size: Option<u64>,
-    // Sum read and write entries without wrapping before checking the output range.
-    requests: Option<u128>,
-    sectors: Option<u128>,
-    times: PhaseTimes,
+    disk_size: Option<u64>,
+    memory_size: Option<u64>,
+    main_seconds: Option<u64>,
 }
 
 impl ObsStatistics {
@@ -409,53 +325,8 @@ impl ObsStatistics {
                 .memory_peak_bytes
                 .or(sample.working_set_peak_bytes)
                 .map(|bytes| bytes.div_ceil(MIB)),
-            times: PhaseTimes {
-                main: sample.main_wall_ms.map(|ms| Phase::seconds(ms / 1000)),
-                ..PhaseTimes::default()
-            },
-            ..Self::default()
+            main_seconds: sample.main_wall_ms.map(|ms| ms / 1000),
         }
-    }
-
-    pub(super) fn main_seconds(&self) -> Option<u64> {
-        self.times.main.as_ref().map(|main| main.time.value)
-    }
-
-    pub(super) fn parse(text: &str, vm: VmType) -> Self {
-        let mut stats = Self::default();
-        for (key, value) in text.lines().filter_map(|line| line.split_once(": ")) {
-            // Container builds sample their own cgroup instead of using guest-wide values.
-            if vm != VmType::Kvm && (!key.starts_with("TIME_") || key == "TIME_cpusteal") {
-                continue;
-            }
-            let value = value.trim_ascii();
-            if !value.as_bytes().iter().all(u8::is_ascii_digit) {
-                continue;
-            }
-            let Ok(value) = value.parse::<u64>() else {
-                continue;
-            };
-            match key {
-                "MAX_mb_used_on_disk" => stats.disk_size = Some(value),
-                "MAX_mb_used_memory" => stats.memory_size = Some(value),
-                "IO_requests_read" | "IO_requests_write" => {
-                    *stats.requests.get_or_insert(0) += u128::from(value);
-                }
-                "IO_sectors_read" | "IO_sectors_write" => {
-                    *stats.sectors.get_or_insert(0) += u128::from(value);
-                }
-                "TIME_preinstall" => stats.times.preinstall = Some(Phase::seconds(value)),
-                "TIME_install" => stats.times.install = Some(Phase::seconds(value)),
-                "TIME_main_build" => stats.times.main = Some(Phase::seconds(value)),
-                "TIME_postchecks" => stats.times.postchecks = Some(Phase::seconds(value)),
-                "TIME_rpmlint" => stats.times.rpmlint = Some(Phase::seconds(value)),
-                "TIME_buildcmp" => stats.times.buildcmp = Some(Phase::seconds(value)),
-                "TIME_deltarpms" => stats.times.deltarpms = Some(Phase::seconds(value)),
-                "TIME_cpusteal" => stats.times.cpusteal = Some(Phase::seconds(value)),
-                _ => {}
-            }
-        }
-        stats
     }
 }
 
@@ -526,29 +397,22 @@ mod tests {
     }
 
     #[test]
-    fn statistics_accept_only_known_numeric_vm_metrics() {
+    fn statistics_use_worker_timing_and_round_measured_usage() {
         let mut dispatched: BuildInfo = xml::from_str(DISPATCHED).unwrap();
         dispatched.verifymd5 = Some("abcdef0123456789abcdef0123456789".parse().unwrap());
         let generated = metadata(&dispatched, &[])
-            .statistics()
-            .into_owned()
-            .xml_at(
+            .statistics_xml(
                 BuildTimes {
                     start: 1_700_000_000,
                     end: 1_700_000_004,
                     elapsed: 9,
                 },
-                &mut ObsStatistics::parse(
-                    "MAX_mb_used_on_disk: 1005\nMAX_mb_used_memory: 288\n\
-                     IO_requests_read: 12\nIO_requests_write: 3\n\
-                     IO_sectors_read: 18446744073709551615\nIO_sectors_write: 1\n\
-                     TIME_preinstall: 0\nTIME_install: -1\nTIME_main_build: 7\n\
-                     TIME_postchecks: 3: 4\nTIME_rpmlint: +2\nTIME_buildcmp: NaN\n\
-                     TIME_deltarpms: 18446744073709551616\nTIME_cpusteal: 1\n\
-                     TIME_total: 999\nTIME_download: 999\nworkerid: 999\njobid: 999\n\
-                     endtime: 999\nMAX_mb_used_memory: <spoofed/>\n",
-                    VmType::Kvm,
-                ),
+                &ObsStatistics::from_sample(Some(&ResourceTelemetry {
+                    disk_peak_bytes: Some(1004 * MIB + 1),
+                    working_set_peak_bytes: Some(288 * MIB),
+                    main_wall_ms: Some(7999),
+                    ..Default::default()
+                })),
             )
             .unwrap();
         assert_eq!(
@@ -558,7 +422,6 @@ mod tests {
   <disk>
     <usage>
       <size unit="M">1005</size>
-      <io_requests>15</io_requests>
     </usage>
   </disk>
   <memory>
@@ -570,15 +433,9 @@ mod tests {
     <total>
       <time unit="s">9</time>
     </total>
-    <preinstall>
-      <time unit="s">0</time>
-    </preinstall>
     <main>
       <time unit="s">7</time>
     </main>
-    <cpusteal>
-      <time unit="s">1</time>
-    </cpusteal>
   </times>
   <info>
     <workerid>worker&amp;1</workerid>

@@ -188,7 +188,7 @@ pub(crate) fn check_sources(sources: &[SourceInput]) -> Result<BTreeSet<String>,
     Ok(rpms)
 }
 
-pub(super) fn non_rpm_package(name: &[u8]) -> bool {
+fn non_rpm_package(name: &[u8]) -> bool {
     [
         b".deb".as_slice(),
         b".ddeb",
@@ -213,7 +213,6 @@ pub(super) fn non_rpm_package(name: &[u8]) -> bool {
 pub(crate) async fn check_certificate(
     path: &Path,
     certificate: &ProjectCertificate,
-    require_embedded: bool,
 ) -> Result<(), RecipeError> {
     let mut recipe = String::new();
     File::open(path)
@@ -227,13 +226,12 @@ pub(crate) async fn check_certificate(
         recipe.len() as u64 <= MAX_RECIPE_BYTES,
         "pesign repackage recipe exceeds 16 MiB",
     )?;
-    check_embedded_certificate(&recipe, certificate, require_embedded)
+    check_embedded_certificate(&recipe, certificate)
 }
 
 fn check_embedded_certificate(
     recipe: &str,
     certificate: &ProjectCertificate,
-    require_embedded: bool,
 ) -> Result<(), RecipeError> {
     let Some((_, rest)) = recipe.split_once("\ncat >cert.crt <<EOF\n") else {
         return Err(RecipeError(
@@ -251,25 +249,22 @@ fn check_embedded_certificate(
         "duplicate pesign recipe certificate block",
     )?;
     RecipeError::check(
-        !require_embedded || !embedded.is_empty(),
+        !embedded.is_empty(),
         "native pesign recipe lacks an embedded project certificate",
     )?;
-    if !embedded.is_empty() {
-        RecipeError::check(
-            embedded.starts_with("-----BEGIN CERTIFICATE-----\n")
-                && embedded.ends_with("\n-----END CERTIFICATE-----"),
-            "invalid embedded pesign recipe certificate",
-        )?;
-        let (remaining, actual) = parse_x509_pem(embedded.as_bytes())
-            .map_err(|_| RecipeError("invalid embedded pesign recipe certificate"))?;
-        let (_, expected) = parse_x509_pem(certificate.as_bytes())
-            .map_err(|_| RecipeError("invalid lease project certificate"))?;
-        RecipeError::check(
-            remaining.is_empty() && actual.contents == expected.contents,
-            "pesign recipe certificate differs from the lease project certificate",
-        )?;
-    }
-    Ok(())
+    RecipeError::check(
+        embedded.starts_with("-----BEGIN CERTIFICATE-----\n")
+            && embedded.ends_with("\n-----END CERTIFICATE-----"),
+        "invalid embedded pesign recipe certificate",
+    )?;
+    let (remaining, actual) = parse_x509_pem(embedded.as_bytes())
+        .map_err(|_| RecipeError("invalid embedded pesign recipe certificate"))?;
+    let (_, expected) = parse_x509_pem(certificate.as_bytes())
+        .map_err(|_| RecipeError("invalid lease project certificate"))?;
+    RecipeError::check(
+        remaining.is_empty() && actual.contents == expected.contents,
+        "pesign recipe certificate differs from the lease project certificate",
+    )
 }
 
 #[cfg(test)]
@@ -404,13 +399,12 @@ mod tests {
         let pem = include_str!("../../tests/fixtures/project-certificate.pem");
         let cert = ProjectCertificate::parse(pem.as_bytes().to_vec())?;
         let recipe = |body: &str| format!("Name: pesign-repackage\n{CERT_START}\n{body}EOF\n");
-        check_embedded_certificate(&recipe(pem), &cert, true)?;
-        check_embedded_certificate(&recipe(""), &cert, false)?;
-        assert!(check_embedded_certificate(&recipe(""), &cert, true).is_err());
+        check_embedded_certificate(&recipe(pem), &cert)?;
+        assert!(check_embedded_certificate(&recipe(""), &cert).is_err());
         let before = "-----BEGIN CERTIFICATE-----\n";
         let replacement = format!("{before}Z{}", &pem[before.len() + 1..]);
-        assert!(check_embedded_certificate(&recipe(&replacement), &cert, true).is_err());
-        assert!(check_embedded_certificate("Name: pesign-repackage\n", &cert, true).is_err());
+        assert!(check_embedded_certificate(&recipe(&replacement), &cert).is_err());
+        assert!(check_embedded_certificate("Name: pesign-repackage\n", &cert).is_err());
         Ok(())
     }
 }

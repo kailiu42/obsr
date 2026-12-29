@@ -128,14 +128,6 @@ fn selection_error(error: &anyhow::Error) -> Option<&SelectionError> {
     })
 }
 
-pub(crate) fn needs_retention(error: &anyhow::Error) -> bool {
-    error.is::<ReapError>()
-        || matches!(
-            selection_error(error),
-            Some(SelectionError::ExitUnconfirmed { .. })
-        )
-}
-
 pub(super) fn classify(error: &anyhow::Error) -> Settlement {
     let stage = error.downcast_ref::<BootError>().map(|error| error.stage);
     let mut result = if let Some(error) = selection_error(error) {
@@ -219,7 +211,6 @@ mod tests {
             cleanup: ReapError::new(anyhow::anyhow!("extractor not reaped")),
         }
         .into();
-        assert!(needs_retention(&error));
         let result = classify(&error);
         assert_eq!(result.stage, Some(BootFailure::Input));
         assert_eq!(result.retain_reason, Some("unreaped_process"));

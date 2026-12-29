@@ -1000,12 +1000,12 @@ commit results to repostore.
 
 ## Build workers
 
-Use `worker` for the existing DaemonSet described below. The opt-in
-`podWorker` component instead runs one controller with a durable claim
-in the release namespace and creates one Job per build attempt in a
-dedicated namespace. It does not change existing workers, worker pools,
-or project isolation defaults. See the [Pod worker guide](docs/k3s-pod-worker.md)
-for runtime prerequisites, policy, and verification.
+Use `worker` for native RPM/KVM builds, including both PESIGN rounds.
+The opt-in `podWorker` component supports RPM, Debian, Arch, and Alpine
+on certified user namespace or Kata nodes. It runs one controller with
+a durable claim and creates one Job per attempt in a dedicated scratch
+namespace. See the [Pod worker guide](docs/k3s-pod-worker.md) for
+runtime prerequisites, explicit resource grants, and verification.
 
 Run the worker chart in a separate namespace where the cluster administrator
 allows privileged Pods. Use a dedicated, labelled build node pool, preferably
@@ -1014,20 +1014,31 @@ without `worker.enabled: true`, `worker.privileged: true` and a nonempty
 `worker.nodeSelector`. Install only one worker DaemonSet per pool: the
 worker ID is the node name, not the ephemeral Pod name.
 
-The only supported `worker.config.build.vm_type` values are `kvm` for
-production and `podman` for development and end-to-end testing.
-Projects default to VM isolation (`vm`), which excludes ordinary Podman
-workers. When no suitable worker matches the effective policy, the build
-stays `scheduled` and the build result's `details` explains why. See
-[Upgrade for worker isolation](#upgrade-for-worker-isolation) for the
-administrator procedure and rollout order.
+Projects default to VM isolation (`vm`), which permits native KVM and
+certified Kata, not user namespaces. An explicit `kvm` policy permits
+only KVM, not Kata. Do not automatically relax isolation policies to move
+builds between pools. When no suitable worker matches the effective
+policy, the build stays `scheduled` and its `details` explains why.
 
-### Upgrade from a removed backend
+The dispatcher does not select pools by package format. Separate RPM/KVM
+and Pod workers into distinct pools. Group repositories by intended pool
+and set the project or package resource policy's `worker_pool` and any
+required capability. For example, route Debian, Arch and Alpine projects
+only to a Pod pool, and PESIGN work only to an RPM/KVM pool.
 
-Workers configured with `chroot`, `lxc`, or `qemu` will not start on the
-new version, even if Helm accepts the values. Drain the affected workers
-while they are still running the old version. Update
-`worker.config.build.vm_type` in the release values and validate the
+For Debian, convert legacy standalone `debian.control` recipes to `.dsc`
+with their declared sources. `debbuild` and other legacy recipe engines
+are not supported; no worker falls back to obs-build for them.
+
+### Upgrade package workers
+
+Upgrade the dispatcher to worker protocol revision 3 before the workers.
+Drain package workers while they are still running the old version. Set
+`worker.config.build.vm_type: kvm` and `worker.config.build.native_kvm: {}`
+for the RPM DaemonSet. Supply frozen project boot inputs and remove
+`obs_build`, `rollout`, and VM swap/filesystem settings from the old values.
+Replace ordinary Podman or legacy Kubernetes workers with a separately
+owned native Pod pool. Validate the
 rendered worker configuration with the new worker image and the same
 credential and CA mounts as the intended deployment:
 
@@ -1070,6 +1081,7 @@ worker:
       trusted_origins: [https://storage.example.net]
     build:
       vm_type: kvm
+      native_kvm: {}
 ```
 
 The chart generates a standalone worker configuration. `global.config`
@@ -1079,8 +1091,9 @@ existing ConfigMap with a `ca.crt` bundle. For mTLS, set
 and/or `worker.storageMtls.existingSecret` (a complete `identity.pem` by
 default). Private inputs are mounted read-only with mode `0600`.
 
-For KVM, enable virtualization on the selected nodes and, when using a
-device plugin, request its resource under `worker.resources.limits` (for
+Enable virtualization and provide `/dev/kvm`, `/dev/vhost-vsock`, and
+writable cgroup v2 CPU and memory delegation on the selected nodes.
+When using a device plugin, request its resource under `worker.resources.limits` (for
 example `devices.example.net/kvm: 1`, with the name and number matching the
 plugin). Set CPU, memory and ephemeral-storage resources for the configured
 slots. Root and cache are separate directories in a shared node-local
@@ -1123,22 +1136,16 @@ are inferred by the worker at startup.
 
 `worker.config.worker.slots` is still the maximum build count. Builds with
 grants may run at lower concurrency if their total resources do not fit.
-Allow for `worker.config.build.vm.overhead` (512 MiB by default) and twice
-the VM swap size per KVM build when sizing the budget. Builds without
-grants retain static sizes and slot-only admission. See [worker capacity
+Allow for `worker.config.build.vm.overhead` (512 MiB by default), guest
+system and boot preparation memory, and the native disk reservations for
+each KVM build. KVM builds without grants retain static sizes and slot-only
+admission; native Pod builds always need an explicit grant. See [worker capacity
 and upgrade guidance](../../worker/README.md#build-capacity-and-cgroup-delegation)
 for the inference rules and static sizing.
 
-Before enabling Podman capacity on a DaemonSet, verify that the node's
-container runtime provides a writable cgroup v2 subtree for the worker
-with the `cpu`, `memory` and `pids` controllers. A privileged Pod alone
-does not guarantee delegation. Do not mount the host cgroup hierarchy or
-broaden permissions to supply it. Without delegation, Podman uses
-revision 1 and fixed specs only if `worker.config.capacity` is omitted
-entirely; with an explicit capacity block it refuses to start. KVM stays
-on revision 2 but loses cgroup measurement and enforcement. Check
-existing Podman resource limits before upgrading: delegated build
-containers now run under their worker container's limits.
+A privileged Pod alone does not guarantee delegation. Do not mount the host
+cgroup hierarchy or broaden permissions to supply it. The native KVM daemon
+refuses to start without the delegated CPU and memory controllers.
 
 ## OBS-compatible API
 
@@ -1291,18 +1298,15 @@ until their turn and wait for each rollout to finish before proceeding:
 2. Upgrade every repostore shard. An older repostore rejects result
    commits that include the new telemetry field.
 3. Upgrade the scheduler for each architecture.
-4. Upgrade the dispatcher. Before starting this step, set the policy
-   for any projects intentionally built in a Podman-only environment.
-   Do not rely on isolation policies until all old dispatcher replicas
-   have exited; they do not enforce the policies.
-5. Upgrade workers. Existing revision 1 KVM workers can continue to
-   build VM-isolated jobs while waiting for the worker upgrade.
+4. Upgrade the dispatcher. Do not rely on isolation policies until all
+   old dispatcher replicas have exited; they do not enforce the policies.
+5. Upgrade the drained workers as described in [Build workers](#build-workers).
 
 Outside disposable kind, an administrator with a browser session can
 `GET /ui-api/v1/projects/{project}/resource-policy` and then `PUT` the
 replacement at the same URL. Keep the other stored policy fields
 unchanged, set `"isolation_policy": "any"` only for projects that should
-allow ordinary containers, and send the GET response's `ETag` as
+allow user-namespace builds, and send the GET response's `ETag` as
 `If-Match` and the session's CSRF token as `X-CSRF-Token`. Package-level
 restrictions may still require stronger isolation. Do not relax policy
 for projects that require VM isolation.

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use md5::{Digest as _, Md5};
 use obsr_proto::{
+    builder::v1::RecipeFormat,
     capability::CapabilityToken,
     worker::v1::{
         BeginUploadResponse, JobOutcome, ResolveInputsResponse, ResourceTelemetry, ResultFile,
@@ -27,10 +28,10 @@ use super::{
     PHASE_FENCED_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
     local_arch, native, parse_buildinfo,
-    payload::{BuildInput, INPUT, OUTPUT, Payload, WORK, bounded},
+    payload::{INPUT, OUTPUT, Payload, bounded},
 };
 use crate::{
-    executor::{BuildResult, args, results::STAGED_RESULTS, rpmlist},
+    executor::{BuildResult, args, results::STAGED_RESULTS},
     inputs,
 };
 
@@ -118,32 +119,22 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
         parse_buildinfo(&buildinfo).map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
     let arch =
         local_arch().map_err(|_| PhaseError::Infrastructure("detecting worker architecture"))?;
-    let plan = args::validate_for_arch(&arch, &info)
+    let plan = args::validate_pod_for_arch(&arch, &info)
         .map_err(|_| PhaseError::InvalidJob("invalid or unsupported buildinfo"))?;
     let resolved = ResolveInputsResponse::decode(inputs.as_slice())
         .map_err(|_| PhaseError::InvalidJob("invalid resolved input manifest"))?;
     drop(inputs);
-    let native_stage = if let Some(native) = native {
-        let cap = native::input_budget(&native)
-            .map_err(|error| PhaseError::scratch(error, "checking native RPM input scratch"))?;
-        let stage = tempfile::tempdir_in(INPUT)
-            .map_err(|_| PhaseError::Infrastructure("creating native RPM input staging"))?;
-        Some((native, stage, cap))
-    } else {
-        None
-    };
-    let (work, cap) = native_stage
-        .as_ref()
-        .map_or((Path::new(WORK), None), |(_, stage, cap)| {
-            (stage.path(), Some(*cap))
-        });
+    let cap = native::input_budget(&native)
+        .map_err(|error| PhaseError::scratch(error, "checking native input scratch"))?;
+    let stage = tempfile::tempdir_in(INPUT)
+        .map_err(|_| PhaseError::Infrastructure("creating native input staging"))?;
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
     let mut tickets = Tickets::start(Phase::Fetch)
         .await
         .map_err(|_| PhaseError::Infrastructure("reading projected fetch ticket"))?;
     let prepared = loop {
         let previous = tickets.snapshot.borrow().token.clone();
-        match inputs::stage(&plane, work, &plan, &resolved, &tickets.cap, cap).await {
+        match inputs::stage(&plane, stage.path(), &plan, &resolved, &tickets.cap, cap).await {
             Ok(inputs) => break inputs,
             Err(error) if error.unauthorized() => {
                 drop(
@@ -158,31 +149,19 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
             Err(error) => return Err(PhaseError::Inputs(error)),
         }
     };
-    if let Some((native, stage, cap)) = native_stage {
-        native::pack(stage.path(), &plan, &prepared, native, job_id, jobs, cap).map_err(
-            |error| {
-                if error.is::<std::io::Error>()
-                    || error.is::<rustix::io::Errno>()
-                    || error.is::<tempfile::PersistError>()
-                {
-                    PhaseError::Infrastructure("packing native RPM inputs")
-                } else {
-                    PhaseError::InvalidJob("invalid or unsupported native RPM inputs")
-                }
-            },
-        )?;
-        return stage
-            .close()
-            .map_err(|_| PhaseError::Infrastructure("clearing unpacked native RPM inputs"));
-    }
-    let work = Path::new(WORK);
-    let list = rpmlist::render(&info, &prepared.packages)
-        .map_err(|_| PhaseError::InvalidJob("invalid build dependency list"))?;
-    fs::write(work.join(".build.rpmlist"), list)
-        .map_err(|_| PhaseError::Infrastructure("writing build dependency list"))?;
-    BuildInput { buildinfo, jobs }
-        .write(work)
-        .map_err(|_| PhaseError::Infrastructure("writing build input handoff"))
+    native::pack(stage.path(), &plan, &prepared, native, job_id, jobs, cap).map_err(|error| {
+        if error.is::<std::io::Error>()
+            || error.is::<rustix::io::Errno>()
+            || error.is::<tempfile::PersistError>()
+        {
+            PhaseError::Infrastructure("packing native inputs")
+        } else {
+            PhaseError::InvalidJob("invalid or unsupported native inputs")
+        }
+    })?;
+    stage
+        .close()
+        .map_err(|_| PhaseError::Infrastructure("clearing unpacked native inputs"))
 }
 
 pub(super) async fn transfer() -> Result<(), PhaseError> {
@@ -193,27 +172,26 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         buildinfo,
         ..
     } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
-    let native_bytes = native.map(|input| input.output_bytes);
-    let work = Path::new(if native_bytes.is_some() { OUTPUT } else { WORK });
-    let (mut result, mut outcome) = transfer_handoff(work, native_bytes)?;
-    let mut files = if let Some(native_bytes) = native_bytes {
-        let (bytes, count) = native::output_budget(native_bytes)
-            .map_err(|_| PhaseError::Infrastructure("checking native RPM output limits"))?;
-        if outcome == JobOutcome::Succeeded
-            && !result.names.iter().all(|name| name.ends_with(".rpm"))
-        {
-            return Err(PhaseError::Infrastructure(
-                "invalid native RPM artifact name",
-            ));
-        }
-        checked_artifacts(work, &result.names, Some((bytes, count)))
-    } else {
-        artifact_paths(work, &result.names)
+    let work = Path::new(OUTPUT);
+    let info =
+        parse_buildinfo(&buildinfo).map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
+    let arch =
+        local_arch().map_err(|_| PhaseError::Infrastructure("detecting worker architecture"))?;
+    let plan = args::validate_pod_for_arch(&arch, &info)
+        .map_err(|_| PhaseError::InvalidJob("invalid or unsupported buildinfo"))?;
+    let (mut result, mut outcome) = transfer_handoff(work, native.output_bytes)?;
+    let budget = native::output_budget(native.output_bytes)
+        .map_err(|_| PhaseError::Infrastructure("checking native output limits"))?;
+    let format = obsr_builder::core::recipe_format(plan.name)
+        .ok_or(PhaseError::InvalidJob("unsupported native recipe format"))?;
+    if result.format != format as i32 {
+        return Err(PhaseError::Infrastructure(
+            "native artifact handoff disagrees with the assigned recipe format",
+        ));
     }
-    .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
-    if native_bytes.is_some() && outcome == JobOutcome::Genbuildreqs {
-        let info = parse_buildinfo(&buildinfo)
-            .map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
+    let mut files = checked_artifacts(work, &result.names, budget)
+        .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
+    if outcome == JobOutcome::Genbuildreqs {
         let repeated =
             repeated_requirements(work, info.genbuildreqs.as_ref().map(|pin| pin.as_str()))
                 .map_err(|_| {
@@ -286,14 +264,9 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     .map_err(|_| PhaseError::Infrastructure("emitting transfer manifest"))
 }
 
-fn transfer_handoff(
-    work: &Path,
-    native_bytes: Option<u64>,
-) -> Result<(Handoff, JobOutcome), PhaseError> {
-    if let Some(bytes) = native_bytes {
-        native::scratch(work, true, Some(bytes))
-            .map_err(|error| PhaseError::scratch(error, "checking native RPM output scratch"))?;
-    }
+fn transfer_handoff(work: &Path, native_bytes: u64) -> Result<(Handoff, JobOutcome), PhaseError> {
+    native::scratch(work, true, Some(native_bytes))
+        .map_err(|error| PhaseError::scratch(error, "checking native output scratch"))?;
     Handoff::read(work).map_err(|_| PhaseError::Infrastructure("reading build result handoff"))
 }
 
@@ -353,36 +326,26 @@ fn repeated_requirements(root: &Path, pin: Option<&str>) -> Result<bool> {
     }))
 }
 
-fn artifact_paths(root: &Path, names: &[String]) -> Result<Vec<std::path::PathBuf>> {
-    checked_artifacts(root, names, None)
-}
-
 fn checked_artifacts(
     root: &Path,
     names: &[String],
-    budget: Option<(u64, u32)>,
+    (mut bytes_left, count): (u64, u32),
 ) -> Result<Vec<std::path::PathBuf>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    ensure!(
-        budget.is_none_or(|(_, count)| names.len() <= count as usize),
-        "too many native RPM artifacts"
-    );
+    ensure!(names.len() <= count as usize, "too many native artifacts");
     let dir = open(root, DIRECTORY, Mode::empty())?;
-    let mut bytes_left = budget.map(|(bytes, _)| bytes);
     names
         .iter()
         .map(|name| {
             let relative = Path::new(STAGED_RESULTS).join(name);
             let fd = check_regular(&dir, &relative).context("checking staged build artifact")?;
-            if let Some(left) = &mut bytes_left {
-                let size = u64::try_from(fstat(&fd)?.st_size)?;
-                ensure!(size != 0, "empty native RPM artifact");
-                *left = left
-                    .checked_sub(size)
-                    .context("native RPM artifacts exceed their byte limit")?;
-            }
+            let size = u64::try_from(fstat(&fd)?.st_size)?;
+            ensure!(size != 0, "empty native artifact");
+            bytes_left = bytes_left
+                .checked_sub(size)
+                .context("native artifacts exceed their byte limit")?;
             Ok(root.join(relative))
         })
         .collect()
@@ -396,14 +359,17 @@ pub(super) struct Handoff {
     names: Vec<String>,
     #[prost(message, optional, tag = "3")]
     telemetry: Option<ResourceTelemetry>,
+    #[prost(enumeration = "obsr_proto::builder::v1::RecipeFormat", tag = "4")]
+    format: i32,
 }
 
 impl Handoff {
-    pub(super) fn write(root: &Path, result: BuildResult) -> Result<()> {
+    pub(super) fn write(root: &Path, result: BuildResult, format: RecipeFormat) -> Result<()> {
         let result = Self {
             outcome: result.outcome as i32,
             names: result.files.into_keys().collect(),
             telemetry: result.telemetry,
+            format: format as i32,
         };
         result.validate()?;
         ensure!(
@@ -424,6 +390,17 @@ impl Handoff {
 
     fn validate(&self) -> Result<JobOutcome> {
         let outcome = JobOutcome::try_from(self.outcome).context("invalid build outcome")?;
+        let format = RecipeFormat::try_from(self.format).context("invalid recipe format")?;
+        ensure!(
+            matches!(
+                format,
+                RecipeFormat::Rpm
+                    | RecipeFormat::Debian
+                    | RecipeFormat::Arch
+                    | RecipeFormat::Alpine
+            ) && (outcome != JobOutcome::Genbuildreqs || format == RecipeFormat::Rpm),
+            "unsupported recipe format for the native Pod outcome"
+        );
         validate_names(
             outcome,
             self.names.iter().map(String::as_str),
@@ -609,7 +586,7 @@ mod tests {
     fn native_scratch_errors_reserve_preflight_exit_for_confirmed_mismatch() -> Result<()> {
         let volume = tempfile::tempdir()?;
         let missing = volume.path().join("missing");
-        let operation = "checking native RPM input scratch";
+        let operation = "checking native input scratch";
         for (path, expected) in [
             (volume.path(), NATIVE_PREFLIGHT_EXIT_CODE),
             (missing.as_path(), PHASE_BADHOST_EXIT_CODE),
@@ -628,12 +605,33 @@ mod tests {
     #[test]
     fn native_transfer_checks_geometry_before_opening_the_handoff() -> Result<()> {
         let volume = tempfile::tempdir()?;
-        let missing_handoff = transfer_handoff(volume.path(), None).unwrap_err();
-        assert_eq!(missing_handoff.exit_code(), PHASE_BADHOST_EXIT_CODE);
-        let mismatch = transfer_handoff(volume.path(), Some(0)).unwrap_err();
+        let mismatch = transfer_handoff(volume.path(), 0).unwrap_err();
         assert_eq!(mismatch.exit_code(), NATIVE_PREFLIGHT_EXIT_CODE);
-        let missing_volume = transfer_handoff(&volume.path().join("missing"), Some(0)).unwrap_err();
+        let missing_volume = transfer_handoff(&volume.path().join("missing"), 0).unwrap_err();
         assert_eq!(missing_volume.exit_code(), PHASE_BADHOST_EXIT_CODE);
+        Ok(())
+    }
+
+    #[test]
+    fn native_handoff_keeps_non_rpm_format_and_rejects_non_rpm_dynamic_requirements() -> Result<()>
+    {
+        let volume = tempfile::tempdir()?;
+        let root = volume.path();
+        let mut build = BuildResult::empty(JobOutcome::Succeeded);
+        build.files.insert("demo.apk".into(), root.join("demo.apk"));
+        Handoff::write(root, build, RecipeFormat::Alpine)?;
+        let (handoff, outcome) = Handoff::read(root)?;
+        assert_eq!(outcome, JobOutcome::Succeeded);
+        assert_eq!(handoff.names, ["demo.apk"]);
+        assert_eq!(handoff.format, RecipeFormat::Alpine as i32);
+
+        let mut dynamic = BuildResult::empty(JobOutcome::Genbuildreqs);
+        dynamic
+            .files
+            .insert(native::GENERATED.into(), root.join(native::GENERATED));
+        let other = tempfile::tempdir()?;
+        assert!(Handoff::write(other.path(), dynamic, RecipeFormat::Debian).is_err());
+        assert!(!other.path().join(HANDOFF).exists());
         Ok(())
     }
 
@@ -690,15 +688,15 @@ mod tests {
         fs::create_dir(&staged).unwrap();
         let file = staged.join("valid.rpm");
         fs::write(&file, b"package").unwrap();
-        let paths = artifact_paths(root, &["valid.rpm".into()]).unwrap();
+        let paths = checked_artifacts(root, &["valid.rpm".into()], (100, 2)).unwrap();
         assert_eq!(paths.as_slice(), std::slice::from_ref(&file));
         symlink(&file, staged.join("symlink.rpm")).unwrap();
-        assert!(artifact_paths(root, &["symlink.rpm".into()]).is_err());
+        assert!(checked_artifacts(root, &["symlink.rpm".into()], (100, 2)).is_err());
         fs::hard_link(file, staged.join("hardlink.rpm")).unwrap();
-        assert!(artifact_paths(root, &["hardlink.rpm".into()]).is_err());
+        assert!(checked_artifacts(root, &["hardlink.rpm".into()], (100, 2)).is_err());
         fs::rename(&staged, root.join("other")).unwrap();
         symlink("other", staged).unwrap();
-        assert!(artifact_paths(root, &["valid.rpm".into()]).is_err());
+        assert!(checked_artifacts(root, &["valid.rpm".into()], (100, 2)).is_err());
     }
 
     #[test]
@@ -709,10 +707,10 @@ mod tests {
         let names = ["main.rpm".into(), "source.src.rpm".into()];
         fs::write(staged.join(&names[0]), b"main")?;
         fs::write(staged.join(&names[1]), b"source")?;
-        assert!(checked_artifacts(volume.path(), &names, Some((9, 2))).is_err());
-        assert!(checked_artifacts(volume.path(), &names, Some((10, 1))).is_err());
+        assert!(checked_artifacts(volume.path(), &names, (9, 2)).is_err());
+        assert!(checked_artifacts(volume.path(), &names, (10, 1)).is_err());
         assert_eq!(
-            checked_artifacts(volume.path(), &names, Some((10, 2)))?,
+            checked_artifacts(volume.path(), &names, (10, 2))?,
             [staged.join(&names[0]), staged.join(&names[1])]
         );
         Ok(())
