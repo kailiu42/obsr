@@ -1,13 +1,19 @@
-use std::{env, process::Stdio, time::Duration};
+use std::{
+    cell::Cell,
+    env,
+    future::Future,
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, mpsc},
-    time::{Instant, sleep, timeout},
+    sync::{Mutex, mpsc, oneshot},
+    time::{Instant, MissedTickBehavior, sleep, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
@@ -37,6 +43,7 @@ const WORKLOAD: Duration = Duration::from_secs(90);
 const EXPIRY: Duration = Duration::from_secs(25);
 const MAIN_PACKAGE: &str = "protocol-active";
 const NEXT_PACKAGE: &str = "protocol-waiting";
+const GENERATION_PACKAGE: &str = "protocol-generation";
 static SERIAL: Mutex<()> = Mutex::const_new(());
 
 fn hook(args: &[&str]) -> Result<Command> {
@@ -58,13 +65,20 @@ async fn call(args: &[&str]) -> Result<String> {
         output.status.success(),
         "{args:?} failed ({}): {}",
         output.status,
-        if args == ["protocol", "token"] {
+        if args.starts_with(&["protocol", "token"]) {
             "(credential command output omitted)".into()
         } else {
             String::from_utf8_lossy(&output.stderr)
         }
     );
     Ok(String::from_utf8(output.stdout)?)
+}
+
+async fn db<T: DeserializeOwned>(args: &[&str]) -> Result<T> {
+    let mut command = vec!["db"];
+    command.extend_from_slice(args);
+    let output = call(&command).await?;
+    serde_json::from_str(&output).with_context(|| format!("invalid database evidence: {args:?}"))
 }
 
 type Gateway = WorkerGatewayClient<tonic::transport::Channel>;
@@ -243,6 +257,7 @@ impl Worker {
 
     async fn renew(&mut self, job: &mut AssignJob) -> Result<()> {
         let mut tick = tokio::time::interval(self.heartbeat_interval / 2);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         timeout(Duration::from_secs(45), async {
             loop {
                 tokio::select! {
@@ -261,22 +276,14 @@ impl Worker {
         }).await.context("no ordered LeaseRenewed after Ready(0)")?
     }
 
-    async fn no_assignment(
-        &mut self,
-        job: &mut AssignJob,
-        duration: Duration,
-        observer: &DrainObserver<'_>,
-    ) -> Result<()> {
+    async fn no_assignment(&mut self, job: &mut AssignJob, duration: Duration) -> Result<()> {
         let mut heartbeat = tokio::time::interval(self.heartbeat_interval / 2);
-        let mut sample = tokio::time::interval(POLL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let until = Instant::now() + duration;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(until) => return Ok(()),
                 _ = heartbeat.tick() => self.heartbeat(Some(job))?,
-                _ = sample.tick() => observer.building_withdrawn(&self.id).await?,
                 response = self.replies.message() => {
                     let Some(response) = response?.and_then(|frame| frame.message) else {
                         bail!("{} stream closed while draining an active lease", self.id);
@@ -289,17 +296,39 @@ impl Worker {
             }
         }
     }
+
+    async fn while_not_ready<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut heartbeat = tokio::time::interval(self.heartbeat_interval / 2);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                response = self.replies.message() => {
+                    let Some(response) = response?.and_then(|frame| frame.message) else {
+                        bail!("{} stream closed before its first Ready", self.id);
+                    };
+                    bail!("{} got {} before its first Ready", self.id, reply_name(&response));
+                }
+                _ = heartbeat.tick() => self.heartbeat(None)?,
+                result = &mut work => return result,
+            }
+        }
+    }
 }
 
 struct DrainObserver<'a> {
-    api: &'a Api,
+    lab: &'a Lab,
+    id: &'a str,
     away: &'a str,
     down: &'a str,
+    baseline: usize,
 }
 
 impl DrainObserver<'_> {
-    async fn building_withdrawn(&self, id: &str) -> Result<()> {
-        let xml = self.api.snapshot(&format!("{id}-draining")).await?;
+    async fn building_withdrawn(&self, stage: &str, initial: bool) -> Result<()> {
+        let id = self.id;
+        let xml = self.lab.api.snapshot(&format!("{id}-{stage}")).await?;
         xml.withdrawn(id)?;
         ensure!(
             xml.building(id, MAIN_PACKAGE)
@@ -309,7 +338,55 @@ impl DrainObserver<'_> {
                 && xml.down(self.down),
             "withdrawal lost building or changed away/down controls: {xml:?}"
         );
+        ensure!(
+            !initial || xml.clients == self.baseline + 1,
+            "Ready(0) miscounted clients: {xml:?}"
+        );
         Ok(())
+    }
+
+    async fn watch(
+        &self,
+        generation: i64,
+        session: &str,
+        renewed: &Cell<bool>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<()> {
+        timeout(RPC, async {
+            loop {
+                let intake = self.lab.intake(self.id, generation).await?;
+                if intake.advertises(session, false) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .context("Ready(0) never published its generation-fenced withdrawal")??;
+        let mut initial = true;
+        loop {
+            // Keep sampling while the independent wire loop sends heartbeats
+            // and validates renewals; a slow XML request cannot stall it.
+            let before_renewal = !renewed.get();
+            self.building_withdrawn(
+                if before_renewal {
+                    "fenced-before-renewal"
+                } else {
+                    "fenced-after-renewal"
+                },
+                initial,
+            )
+            .await?;
+            ensure!(
+                !initial || before_renewal,
+                "first fenced XML sample started after lease renewal"
+            );
+            initial = false;
+            tokio::select! {
+                _ = &mut stop => return Ok(()),
+                () = sleep(POLL) => {}
+            }
+        }
     }
 }
 
@@ -362,21 +439,25 @@ struct Intake {
 }
 
 impl Intake {
+    fn advertises(&self, session: &str, accepting: bool) -> bool {
+        self.hint
+            .as_ref()
+            .is_some_and(|hint| hint.session == session && hint.accepting == accepting)
+    }
+
     fn confirms(&self, worker: &Worker, accepting: bool) -> bool {
         self.heartbeat.as_ref().is_some_and(|heartbeat| {
             heartbeat.generation == worker.generation && heartbeat.session == worker.session
-        }) && self
-            .hint
-            .as_ref()
-            .is_some_and(|hint| hint.session == worker.session && hint.accepting == accepting)
+        }) && self.advertises(&worker.session, accepting)
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Deserialize, Serialize)]
 struct JobRow {
     id: i64,
     attempt: i32,
     lease_id: Option<i64>,
+    lease_deadline_us: Option<i64>,
     committed_lease_id: Option<i64>,
     session_id: Option<String>,
     state: String,
@@ -384,14 +465,53 @@ struct JobRow {
 }
 
 impl JobRow {
+    async fn archive(&self, worker: &str, stage: &str) -> Result<()> {
+        let report = PathBuf::from(env::var_os("OBSR_DRAIN_REPORT").context("OBSR_DRAIN_REPORT")?);
+        let path = report.join(format!("{worker}-{stage}.json"));
+        let evidence = serde_json::json!({
+            "observed_at_us": SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros(),
+            "job": self,
+        });
+        tokio::fs::write(&path, serde_json::to_vec_pretty(&evidence)?)
+            .await
+            .with_context(|| format!("write evidence {}", path.display()))
+    }
+
+    fn unclaimed(&self) -> Result<()> {
+        ensure!(
+            self.state == "scheduled"
+                && self.attempt == 0
+                && self.lease_id.is_none()
+                && self.session_id.is_none(),
+            "fixture already has a persisted claim: {self:?}"
+        );
+        Ok(())
+    }
+
     fn owns(&self, worker: &Worker, job: &AssignJob) -> Result<()> {
         ensure!(
             u64::try_from(self.id)? == job.job_id
                 && u32::try_from(self.attempt)? == job.attempt
                 && self.lease_id.and_then(|lease| u64::try_from(lease).ok()) == Some(job.lease_id)
+                && self
+                    .lease_deadline_us
+                    .and_then(|deadline| u64::try_from(deadline).ok())
+                    .is_some_and(|deadline| deadline / 1_000_000 >= job.lease_expires_at)
                 && self.session_id.as_deref() == Some(worker.session.as_str())
                 && self.state == "building",
             "job is not in its original building lease: {self:?}"
+        );
+        Ok(())
+    }
+
+    fn settled(&self, job: &AssignJob) -> Result<()> {
+        ensure!(
+            u64::try_from(self.id)? == job.job_id
+                && u32::try_from(self.attempt)? == job.attempt
+                && self.committed_lease_id == Some(job.lease_id.try_into()?)
+                && self.result.as_deref() == Some("failed")
+                && matches!(self.state.as_str(), "finished" | "done"),
+            "original attempt did not settle its result: {self:?}"
         );
         Ok(())
     }
@@ -399,7 +519,6 @@ impl JobRow {
 
 struct Lab {
     api: Api,
-    db: PgPool,
     bearer: String,
     a: Replica,
     b: Replica,
@@ -407,6 +526,10 @@ struct Lab {
 
 impl Lab {
     async fn open() -> Result<Self> {
+        Self::open_with_token(&["protocol", "token"]).await
+    }
+
+    async fn open_with_token(token_command: &[&str]) -> Result<Self> {
         let pods = call(&["protocol", "dispatchers"]).await?;
         let mut names = pods.lines();
         let a = names.next().context("missing first dispatcher pod")?;
@@ -416,16 +539,9 @@ impl Lab {
             "expected exactly two distinct dispatcher pods"
         );
         let (a, b) = tokio::try_join!(Replica::open(a), Replica::open(b))?;
-        let db = PgPoolOptions::new()
-            .max_connections(2)
-            .acquire_timeout(RPC)
-            .connect(&env::var("OBSR_DRAIN_DATABASE_URL").context("OBSR_DRAIN_DATABASE_URL")?)
-            .await
-            .context("connect to owned fixture database")?;
-        let bearer = call(&["protocol", "token"]).await?;
+        let bearer = call(token_command).await?;
         Ok(Self {
             api: Api::from_env().await?,
-            db,
             bearer: bearer.trim().into(),
             a,
             b,
@@ -475,13 +591,7 @@ impl Lab {
             "wrong fixture revision or heartbeat settings on {}",
             replica.pod
         );
-        let generation = timeout(
-            RPC,
-            sqlx::query_scalar("SELECT component_registration FROM workers WHERE worker_id = $1")
-                .bind(id)
-                .fetch_one(&self.db),
-        )
-        .await??;
+        let generation = db(&["generation", id]).await?;
         Ok(Worker {
             id: id.into(),
             session: welcome.session_id,
@@ -535,24 +645,47 @@ impl Lab {
         })?
     }
 
+    async fn withdraw_held(&self, held: Held, old: Worker, current: &Worker) -> Result<Intake> {
+        let Worker {
+            id,
+            session,
+            generation,
+            send,
+            replies,
+            ..
+        } = old;
+        drop((send, replies));
+        held.release().await?;
+        timeout(RPC, async {
+            loop {
+                let state = self.intake(&id, generation).await?;
+                if state.advertises(&session, false) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!("{id} generation {generation} did not withdraw after resuming")
+        })??;
+
+        // No current heartbeats between withdrawal and inspection: a
+        // refresh could repair an incorrectly overwritten current hint.
+        self.intake(&id, current.generation).await
+    }
+
     async fn row(&self, project: &str, package: &str) -> Result<Option<JobRow>> {
-        Ok(timeout(RPC, sqlx::query_as(
-            "SELECT j.id, j.attempt, j.lease_id, j.committed_lease_id, j.session_id, j.state, j.result
-             FROM build_jobs j JOIN repositories r ON r.id = j.repository_id
-             JOIN projects p ON p.id = r.project_id
-             WHERE p.name = $1 AND j.package_name = $2 AND j.arch = 'x86_64'
-             ORDER BY j.id DESC LIMIT 1",
-        ).bind(project).bind(package).fetch_optional(&self.db)).await??)
+        let rows: Vec<JobRow> = db(&["job", project, package]).await?;
+        Ok(rows.into_iter().next())
     }
 
     async fn queued(&self, project: &str, package: &str) -> Result<JobRow> {
         timeout(WORKLOAD, async {
             loop {
                 if let Some(row) = self.row(project, package).await? {
-                    ensure!(
-                        row.state == "scheduled" && row.attempt == 0 && row.lease_id.is_none(),
-                        "{project}/{package} already has a persisted claim: {row:?}"
-                    );
+                    row.unclaimed()
+                        .with_context(|| format!("{project}/{package}"))?;
                     return Ok(row);
                 }
                 sleep(POLL).await;
@@ -618,7 +751,7 @@ fn worker_id(case: &str) -> String {
 }
 
 pub(super) async fn prove_token_expiry() -> Result<()> {
-    let lab = Lab::open().await?;
+    let lab = Lab::open_with_token(&["protocol", "token", "short"]).await?;
     let mut observer = lab.worker(&lab.b, &worker_id("expiry-control")).await?;
     // No Ready, active lease, or concurrent session for this identity: the
     // raw terminal status distinguishes token expiry from a transport close.
@@ -651,21 +784,15 @@ async fn ready_zero_with_spare_slot_preserves_lease() -> Result<()> {
     let lab = Lab::open().await?;
     let project = format!("obsr-e2e:qa-drain-{}", Uuid::new_v4().simple());
     let result = active_case(&lab, &project).await;
+    clean_project(&project, result).await
+}
+
+async fn clean_project(project: &str, result: Result<()>) -> Result<()> {
     let cleanup = async {
-        call(&["lifecycle", "delete", &project]).await?;
+        call(&["lifecycle", "delete", project]).await?;
         timeout(HOOK, async {
             loop {
-                let remaining: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM build_jobs j JOIN repositories r ON r.id = j.repository_id
-                        JOIN projects p ON p.id = r.project_id
-                        WHERE p.name = $1 AND p.deleted_at IS NULL
-                            AND j.state IN ('scheduled', 'dispatched', 'building')
-                    )",
-                )
-                .bind(&project)
-                .fetch_one(&lab.db)
-                .await?;
+                let remaining: bool = db(&["runnable", project]).await?;
                 if !remaining {
                     return Ok::<_, anyhow::Error>(());
                 }
@@ -702,12 +829,14 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
         "qa-drain-control",
     ])
     .await?;
+    let baseline = lab.api.snapshot(&label("baseline")).await?.clients;
     let observer = DrainObserver {
-        api: &lab.api,
+        lab,
+        id: &id,
         away: &away,
         down: &down,
+        baseline,
     };
-    let baseline = lab.api.snapshot(&label("baseline")).await?.clients;
     call(&["lifecycle", "project-vm", project]).await?;
     call(&["lifecycle", "submit", project, MAIN_PACKAGE, "fast"]).await?;
     let first = lab.queued(project, MAIN_PACKAGE).await?;
@@ -734,23 +863,60 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
     .context("expected a building and idle entry for the partially occupied worker")??;
 
     a.ready(0)?;
-    a.renew(&mut job).await?;
-    let after = lab.api.snapshot(&label("zero-building")).await?;
-    after.withdrawn(&id)?;
-    ensure!(
-        !after.away(&id)
-            && !after.down(&id)
-            && after.building(&id, MAIN_PACKAGE)
-            && after.clients == baseline + 1
-            && after.away(&away)
-            && after.down(&down),
-        "Ready(0) changed worker liveness, removed its active building entry or miscounted clients"
-    );
-    lab.accepting(&a, false, Some(&job)).await?;
-    lab.row(project, MAIN_PACKAGE)
+    if matches!(env::var("OBSR_DRAIN_MODE").as_deref(), Ok("pre-withdrawal")) {
+        // This image predates the hint altogether. Use the ordered renewal
+        // to prove the zero was processed before applying the XML oracle.
+        a.renew(&mut job).await?;
+        observer.building_withdrawn("zero-building", true).await?;
+        competing_work(lab, project, &mut a, &mut job).await?;
+    } else {
+        let generation = a.generation;
+        let session = a.session.clone();
+        let renewed = Cell::new(false);
+        let (finished, stop) = oneshot::channel();
+        let drive = async {
+            a.renew(&mut job).await?;
+            renewed.set(true);
+            lab.accepting(&a, false, Some(&job)).await?;
+            competing_work(lab, project, &mut a, &mut job).await?;
+            let _ = finished.send(());
+            Ok(())
+        };
+        tokio::try_join!(observer.watch(generation, &session, &renewed, stop), drive)?;
+    }
+    lab.commit(&lab.a, &a, &job).await?;
+    timeout(RPC, async {
+        loop {
+            let last = lab.api.snapshot(&label("last-report")).await?;
+            last.withdrawn(&id)?;
+            if !last.building(&id, MAIN_PACKAGE) {
+                lab.row(project, MAIN_PACKAGE)
+                    .await?
+                    .context("settled job missing")?
+                    .settled(&job)?;
+                return Ok::<_, anyhow::Error>(());
+            }
+            a.heartbeat(None)?;
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .context("completed original lease still building in XML")??;
+    Ok(())
+}
+
+async fn competing_work(
+    lab: &Lab,
+    project: &str,
+    a: &mut Worker,
+    job: &mut AssignJob,
+) -> Result<()> {
+    let active = lab
+        .row(project, MAIN_PACKAGE)
         .await?
-        .context("active job disappeared")?
-        .owns(&a, &job)?;
+        .context("active job disappeared")?;
+    active.owns(a, job)?;
+    active.archive(&a.id, "renewed-lease").await?;
 
     // Publish the competing job only after the gRPC renewal has acknowledged
     // the zero in stream order. The new queue wakeup can race scans on either
@@ -762,22 +928,22 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
     tokio::pin!(submit);
     let second = tokio::select! {
         row = &mut submit => row?,
-        outcome = a.no_assignment(&mut job, WORKLOAD + HOOK, &observer) => {
+        outcome = a.no_assignment(job, WORKLOAD + HOOK) => {
             outcome?;
             bail!("second package did not reach the queue");
         }
     };
-    a.no_assignment(&mut job, Duration::from_secs(4), &observer)
-        .await?;
+    a.no_assignment(job, Duration::from_secs(4)).await?;
     let unclaimed = lab.queued(project, NEXT_PACKAGE).await?;
     ensure!(
         second.id == unclaimed.id,
         "queued job was unexpectedly replaced"
     );
-    lab.row(project, MAIN_PACKAGE)
+    let active = lab
+        .row(project, MAIN_PACKAGE)
         .await?
-        .context("active job disappeared")?
-        .owns(&a, &job)?;
+        .context("active job disappeared")?;
+    active.owns(a, job)?;
 
     let mut b = lab.worker(&lab.b, &worker_id("control")).await?;
     b.ready(1)?;
@@ -806,7 +972,7 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
     };
     let claimed = tokio::select! {
         row = claimed => row?,
-        outcome = a.no_assignment(&mut job, RPC * 2, &observer) => {
+        outcome = a.no_assignment(job, RPC * 2) => {
             outcome?;
             bail!("second replica did not dispatch the waiting job");
         }
@@ -855,37 +1021,11 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
     };
     tokio::select! {
         outcome = released => outcome?,
-        outcome = a.no_assignment(&mut job, RPC * 2, &observer) => {
+        outcome = a.no_assignment(job, RPC * 2) => {
             outcome?;
             bail!("late offer did not return to the queue");
         }
     }
-    lab.commit(&lab.a, &a, &job).await?;
-    timeout(RPC, async {
-        loop {
-            let last = lab.api.snapshot(&label("last-report")).await?;
-            last.withdrawn(&id)?;
-            if !last.building(&id, MAIN_PACKAGE) {
-                let row = lab
-                    .row(project, MAIN_PACKAGE)
-                    .await?
-                    .context("settled job missing")?;
-                ensure!(
-                    u64::try_from(row.id)? == job.job_id
-                        && u32::try_from(row.attempt)? == job.attempt
-                        && row.committed_lease_id == Some(job.lease_id.try_into()?)
-                        && row.result.as_deref() == Some("failed")
-                        && matches!(row.state.as_str(), "finished" | "done"),
-                    "original attempt vanished from XML without settling its result: {row:?}"
-                );
-                return Ok::<_, anyhow::Error>(());
-            }
-            a.heartbeat(None)?;
-            sleep(POLL).await;
-        }
-    })
-    .await
-    .context("completed original lease still building in XML")??;
     Ok(())
 }
 
@@ -1010,6 +1150,13 @@ async fn crashed_replica_expires_without_disconnect_cleanup() -> Result<()> {
 async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let lab = Lab::open().await?;
+    let project = format!("obsr-e2e:qa-drain-{}", Uuid::new_v4().simple());
+    let result = generation_case(&lab, &project).await;
+    clean_project(&project, result).await
+}
+
+async fn generation_case(lab: &Lab, project: &str) -> Result<()> {
+    call(&["lifecycle", "project-vm", project]).await?;
     let id = worker_id("generation");
     let label = |stage| format!("{id}-{stage}");
     let baseline = lab.api.snapshot(&label("baseline")).await?.clients;
@@ -1026,7 +1173,7 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
     );
 
     let held = lab.a.hold().await?;
-    let new = lab.worker(&lab.b, &id).await?;
+    let mut new = lab.worker(&lab.b, &id).await?;
     ensure!(
         new.generation > old.generation && new.session != old.session,
         "cross-replica reconnect must advance the registration generation"
@@ -1042,6 +1189,7 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
     ])
     .await?;
     let stale = lab.intake(&id, new.generation).await?;
+    let old_hint = lab.intake(&id, old.generation).await?;
     ensure!(
         stale
             .heartbeat
@@ -1049,11 +1197,9 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
             .is_some_and(|heartbeat| heartbeat.generation == old.generation
                 && heartbeat.session == old.session
                 && heartbeat.accepting)
-            && stale
-                .hint
-                .as_ref()
-                .is_none_or(|hint| hint.session == new.session && !hint.accepting),
-        "expected only the old heartbeat to advertise capacity: {stale:?}"
+            && old_hint.advertises(&old.session, true)
+            && stale.advertises(&new.session, false),
+        "expected only the old generation to advertise capacity: old={old_hint:?}, current={stale:?}"
     );
     let before = lab
         .api
@@ -1064,38 +1210,107 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
         "old heartbeat leaked into the new registration"
     );
     lab.accepting(&new, false, None).await?;
-    lab.api
-        .snapshot(&label("new-heartbeat-before-ready"))
-        .await?
-        .withdrawn(&id)?;
-    new.ready(2)?;
-    lab.accepting(&new, true, None).await?;
-    drop(old);
-    held.release().await?;
 
-    // The real old actor performs its EOF/supersession withdrawal only after
-    // the new Ready has been observed; its write must stay on its own key.
-    let old_generation = observed
-        .heartbeat
-        .context("old heartbeat missing")?
-        .generation;
-    timeout(RPC, async {
+    // The real old actor withdraws only after the new generation registered.
+    // Resume A before staging the workload, not across the scheduler wait.
+    let current = lab.withdraw_held(held, old, &new).await?;
+    ensure!(
+        current.confirms(&new, false),
+        "old withdrawal clobbered current intake: {current:?}"
+    );
+
+    let hold_for = new.heartbeat_interval * 3;
+    let probe = new
+        .while_not_ready(async {
+            call(&["lifecycle", "submit", project, GENERATION_PACKAGE, "fast"]).await?;
+            let probe = lab.queued(project, GENERATION_PACKAGE).await?;
+            probe.archive(&id, "queued-before-ready").await?;
+            let until = Instant::now() + hold_for;
+            timeout(hold_for + RPC, async {
+                loop {
+                    let xml = lab.api.snapshot(&label("queued-before-ready")).await?;
+                    xml.withdrawn(&id)?;
+                    ensure!(
+                        !xml.away(&id) && !xml.down(&id) && xml.clients == baseline,
+                        "new generation lost liveness or added a client before Ready: {xml:?}"
+                    );
+                    let current = lab
+                        .row(project, GENERATION_PACKAGE)
+                        .await?
+                        .context("pre-Ready probe disappeared")?;
+                    current.unclaimed()?;
+                    ensure!(current.id == probe.id, "pre-Ready probe was replaced");
+                    if Instant::now() >= until {
+                        current.archive(&id, "still-queued-before-ready").await?;
+                        return Ok::<_, anyhow::Error>(probe);
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .context("could not observe the queued probe across pre-Ready heartbeats")?
+        })
+        .await?;
+
+    new.ready(2)?;
+    let job = new.assign(probe.id.try_into()?).await?;
+    ensure!(
+        job.attempt == 1,
+        "new generation did not receive the probe's first attempt"
+    );
+    new.started(&job)?;
+    new.ready(0)?;
+    let started = timeout(RPC, async {
         loop {
-            let old_state = lab.intake(&id, old_generation).await?;
-            if old_state.hint.is_some_and(|hint| !hint.accepting) {
-                return Ok::<_, anyhow::Error>(());
+            let row = lab
+                .row(project, GENERATION_PACKAGE)
+                .await?
+                .context("claimed probe disappeared")?;
+            if row.state == "building" {
+                row.owns(&new, &job)?;
+                return Ok::<_, anyhow::Error>(row);
             }
             sleep(POLL).await;
         }
     })
     .await
-    .context("did not observe the actual delayed withdrawal on the old generation")??;
-    // Do not refresh B between the old withdrawal and this observation: a
-    // refresh could repair an incorrectly overwritten current hint.
-    let current = lab.intake(&id, new.generation).await?;
+    .context("new generation did not start the first probe lease")??;
+    started.archive(&id, "claimed-after-ready").await?;
+    lab.accepting(&new, false, Some(&job)).await?;
+    lab.commit(&lab.b, &new, &job).await?;
+    let settled = lab
+        .row(project, GENERATION_PACKAGE)
+        .await?
+        .context("settled generation probe missing")?;
+    settled.settled(&job)?;
+    settled.archive(&id, "probe-result").await?;
+    lab.api
+        .snapshot(&label("new-generation-probe-settled"))
+        .await?
+        .withdrawn(&id)?;
+
+    // Exercise a late withdrawal against a positive generation too: checking
+    // only a negative successor would miss an old write that cleared its Ready.
+    new.ready(2)?;
+    lab.accepting(&new, true, None).await?;
+    let held = lab.b.hold().await?;
+    let successor = lab.worker(&lab.a, &id).await?;
     ensure!(
-        current.confirms(&new, true),
-        "old withdrawal clobbered current intake: {current:?}"
+        successor.generation > new.generation && successor.session != new.session,
+        "return to the first replica did not register a distinct generation"
+    );
+    successor.ready(2)?;
+    lab.accepting(&successor, true, None).await?;
+    ensure!(
+        lab.intake(&id, new.generation)
+            .await?
+            .advertises(&new.session, true),
+        "old positive hint did not survive until the successor was ready"
+    );
+    let current = lab.withdraw_held(held, new, &successor).await?;
+    ensure!(
+        current.confirms(&successor, true),
+        "old withdrawal cleared the successor's positive Ready: {current:?}"
     );
     let after = lab
         .api
@@ -1103,7 +1318,7 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
         .await?;
     ensure!(
         after.idle(&id) && after.clients == baseline + 1,
-        "old withdrawal hid the new idle worker"
+        "old withdrawal hid the successor's idle capacity: {after:?}"
     );
     Ok(())
 }

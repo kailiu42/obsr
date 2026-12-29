@@ -60,8 +60,8 @@ drain_protocol() {
     set -Eeuo pipefail
     case ${1:-} in
         token)
-            [[ -p /dev/stdout ]] || exit 2
-            exec bash "$OBSR_DRAIN_HOOK" lifecycle worker-token
+            [[ $# -le 2 && -p /dev/stdout ]] || exit 2
+            exec bash "$OBSR_DRAIN_HOOK" lifecycle worker-token "${2:-long}"
             ;;
         dispatchers) drain_protocol_dispatchers ;;
         recovery)
