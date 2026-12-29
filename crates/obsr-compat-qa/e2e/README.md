@@ -1134,6 +1134,7 @@ Three classes of evidence are required. None substitutes for another:
 
 ```sh
 cargo test --locked -p obsr-compat-qa --test e2e_native_kvm
+bash crates/obsr-compat-qa/e2e/fixtures/native-kvm/host-fault-replay.sh
 bash crates/obsr-compat-qa/e2e/native-kvm.sh protocol
 ```
 
@@ -1190,6 +1191,7 @@ Use a fresh package and distinct capture for each case. Correlate worker selecti
 | `leap` | Unmodified Leap project, no declared agent. Embedded release agent selected; only genuinely missing frozen tools may be added. |
 | `bootstrap` | Effective inherited bootstrap VMinstall selects the declared package agent, not the embedded one. |
 | `all_tools` | Project initrd with complete tool closure, zero tool extraction. |
+| `partial_tools` | Controlled project initrd with exactly one of the two required tools usable. Supply the other through a frozen preinstall RPM; verify only its necessary closure is extracted. Run this even when the stock Leap input has both tools. |
 | `kernel_missing` | Dispatched project without a kernel candidate: Failed / ProjectBoot(Select), includes `缺少 VMinstall: kernel-obs-build`, no VM/badhost. This differs from a *declared* kernel with no provider, which is unresolvable before assignment. |
 | `bad_package`, `corrupt_initrd`, `missing_tool_supplier`, `kernel_wrong_isa` | Project boot rejection, no VM and no fallback. Keep malformed or wrong-ISA inputs restricted to the disposable test instance. |
 | `agent_bad`, `agent_wrong_isa`, `agent_protocol` | Rejection, never substitute embedded agent for a declared broken/incompatible package. A declared but unresolved agent is unresolvable with zero assignment/VM. |
@@ -1197,6 +1199,8 @@ Use a fresh package and distinct capture for each case. Correlate worker selecti
 | `host_fault`, `recipe_failure`, `oom`, `cancel`, reconnect | Distinguish genuine host badhost from recipe failure and trusted host cgroup OOM; cancellation fences late result, and reconnect renegotiates native revision and fences stale lease. |
 
 After each project boot failure require exactly one failed settlement, zero published RPMs, no badhost, requeue or training, and a healthy project succeeding on the same worker and slot. Confirm cleanup of VM, CID, disks, handles and lease, including after cancellation. Check no publication from an expired lease. A log with no marker or an empty binary response alone does not establish a non-event: collect the scheduler, dispatcher and host ledger through a subsequent healthy scheduling round.
+
+For `host_fault`, use a fresh package and start the independent attempt collector before calling `pool case WORK host_fault TARGET badhost`. After the submitted job's first lease records `Badhost` and the dispatcher requeues it, atomically publish `WORK/incoming/host-fault-attempt.json` (write a temporary file and rename). Use `{"target":"project/repository/package","result":{"id":{"job_id":42,"attempt":1,"lease_id":5},"outcome":"badhost","boot_failure":null,"sequence":3},"requeues":1}` with the recorded target, IDs and event sequence, not the example values. Derive these fields from the first lease's accepted result and recorded requeue, retaining the underlying dispatcher/database and host captures. Cut the first-attempt ledger at that requeue, before any later assignment. The driver copies the receipt into `http/` and takes a public result snapshot for context only; the package might still be scheduled or might have already succeeded under a different lease. Do not use the latest public status, log, or RPM listing to classify the first attempt.
 
 Use the driver for public API captures. Upload approved recipe fixtures and prepare dedicated repositories before requesting jobs. For A/B, make A the `hold` recipe, with a kernel release distinct from B. Use `kernel-rpm` only for controlled A/B and negative inputs, not the untouched Leap sample (argument `-` omits the initrd). The good package should be staged again before recovery. For example:
 

@@ -151,6 +151,7 @@ struct Expected {
     project_b: ProjectLock,
     leap: ProjectLock,
     bootstrap: ProjectLock,
+    partial_tools: ProjectLock,
     all_tools: ProjectLock,
     failures: BTreeMap<FailureKind, FailureLock>,
     budgets: Limits,
@@ -261,6 +262,41 @@ struct RawInputs {
     inventory_proof: PathBuf,
     modprobe_required: bool,
     tools: BTreeMap<ToolName, Tool>,
+}
+
+enum InitrdCase {
+    Leap,
+    PartialTools,
+    AllTools,
+}
+
+impl InitrdCase {
+    fn check_inventory(self, raw: &RawInputs, declares_agent: bool) -> Result<()> {
+        // Tool closures are validated when the raw inputs are registered.
+        match self {
+            Self::Leap => {
+                ensure!(
+                    !declares_agent,
+                    "stock Leap must not declare an agent package"
+                );
+                ensure!(
+                    raw.source_url.as_deref().is_some_and(|url| {
+                        url.starts_with("https://") && !url.chars().any(char::is_whitespace)
+                    }),
+                    "stock Leap must independently record upstream HTTPS provenance"
+                );
+            }
+            Self::PartialTools => ensure!(
+                raw.modprobe_required && raw.tools.len() == 1,
+                "partial_tools must require both tools and directly provide exactly one usable tool"
+            ),
+            Self::AllTools => ensure!(
+                raw.modprobe_required && raw.tools.len() == 2,
+                "all_tools must directly provide both required tools and their closure"
+            ),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,7 +415,7 @@ enum Stage {
     Handshake,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Settlement {
     id: AttemptId,
@@ -560,6 +596,15 @@ struct HostFault {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct HostFaultReceipt {
+    #[serde(rename = "target")]
+    _target: String,
+    result: Settlement,
+    requeues: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Recipe {
     attempt: ServerAttempt,
     exit_code: u8,
@@ -689,6 +734,7 @@ struct Observed {
     project_a_running: Running,
     leap: Success,
     bootstrap: Success,
+    partial_tools: Success,
     all_tools: Success,
     inputs: Vec<RawInputs>,
     agents: Vec<AgentCapture>,
@@ -2162,6 +2208,14 @@ impl<'a> Validator<'a> {
                 && result.sequence > 0,
             "host_fault: independent host fault was misclassified: {result:?}"
         );
+        let receipt_path = self.capture(Path::new("http/host_fault-first-attempt.json"))?;
+        let receipt: HostFaultReceipt =
+            serde_json::from_slice(&bounded_bytes(&receipt_path, 4096)?)
+                .context("host_fault: parse independent first-attempt receipt")?;
+        ensure!(
+            &receipt.result == result && receipt.requeues == ledger.requeues,
+            "host_fault: first-attempt receipt differs from the observed result or requeue count"
+        );
         let recipe = &observed.recipe_failure;
         self.attempt(&recipe.attempt).context("recipe_failure")?;
         self.project_control(&recipe.attempt, &expected.project_b)
@@ -2424,42 +2478,40 @@ fn validate(
     validate_discovery(&mut verifier, &observed.discovery).context("discovery")?;
     verifier.register_inputs(observed)?;
     ensure!(
-        expected.leap.agent_package.is_none(),
-        "stock Leap must not declare an agent package"
-    );
-    ensure!(
         expected.bootstrap.agent_package.is_some(),
         "bootstrap must declare its agent RPM"
     );
-    let leap = verifier
-        .inputs
-        .get(&expected.leap.rpm.key())
-        .context("missing original Leap initrd capture")?
-        .raw;
     ensure!(
-        leap.source_url
-            .as_deref()
-            .is_some_and(|url| url.starts_with("https://") && !url.chars().any(char::is_whitespace))
-            && leap.tools.contains_key(&ToolName::Modprobe)
-            && !leap.tools.contains_key(&ToolName::Mkfs) && leap.modprobe_required,
-        "stock Leap must independently record upstream provenance, a usable modprobe and missing mkfs.ext4"
+        expected.partial_tools.boot.initrd_sha256 != expected.leap.boot.initrd_sha256
+            && expected.partial_tools.boot.initrd_sha256 != expected.all_tools.boot.initrd_sha256,
+        "partial_tools must use a distinct controlled initrd"
     );
-    let full = verifier
-        .inputs
-        .get(&expected.all_tools.rpm.key())
-        .context("missing complete initrd capture")?
-        .raw;
-    ensure!(
-        full.modprobe_required
-            && full.tools.contains_key(&ToolName::Modprobe)
-            && full.tools.contains_key(&ToolName::Mkfs),
-        "all_tools must directly provide both required tools and their closure"
-    );
+    for (name, kind, lock) in [
+        ("leap", InitrdCase::Leap, &expected.leap),
+        (
+            "partial_tools",
+            InitrdCase::PartialTools,
+            &expected.partial_tools,
+        ),
+        ("all_tools", InitrdCase::AllTools, &expected.all_tools),
+    ] {
+        let raw = verifier
+            .inputs
+            .get(&lock.rpm.key())
+            .with_context(|| format!("missing {name} initrd capture"))?
+            .raw;
+        kind.check_inventory(raw, lock.agent_package.is_some())?;
+    }
     for (name, case, lock) in [
         ("project_a", &observed.project_a, a),
         ("project_b", &observed.project_b, b),
         ("leap", &observed.leap, &expected.leap),
         ("bootstrap", &observed.bootstrap, &expected.bootstrap),
+        (
+            "partial_tools",
+            &observed.partial_tools,
+            &expected.partial_tools,
+        ),
         ("all_tools", &observed.all_tools, &expected.all_tools),
     ] {
         ensure!(
@@ -2472,7 +2524,7 @@ fn validate(
         verifier
             .success(case, lock)
             .with_context(|| name.to_owned())?;
-        if name != "all_tools" {
+        if !matches!(name, "partial_tools" | "all_tools") {
             verifier.installed(name, case, &lock.guest_release)?;
         }
     }
@@ -2567,6 +2619,7 @@ fn validate(
         &observed.project_b.guest,
         &observed.leap.guest,
         &observed.bootstrap.guest,
+        &observed.partial_tools.guest,
         &observed.all_tools.guest,
     ]
     .into_iter()
@@ -2654,6 +2707,7 @@ mod tests {
         capture_kind: CaptureKind,
         provenance: String,
         arch: Arch,
+        source_url: Option<String>,
         modprobe_required: bool,
         tools: BTreeMap<ToolName, Tool>,
         extraction: Extraction,
@@ -2696,7 +2750,7 @@ mod tests {
         archive
     }
 
-    fn replay(sample: Replay, arch: Arch) -> Result<()> {
+    fn replay(sample: Replay, arch: Arch, kind: InitrdCase) -> Result<()> {
         ensure!(
             sample.provenance.starts_with("Synthetic"),
             "replay provenance is not labeled"
@@ -2711,7 +2765,7 @@ mod tests {
                 sha256: "f".repeat(64),
             },
             arch,
-            source_url: None,
+            source_url: sample.source_url,
             rpm_file: "synthetic/replay.rpm".into(),
             kernel_file: "synthetic/kernel".into(),
             initrd_file: "synthetic/initrd".into(),
@@ -2722,6 +2776,7 @@ mod tests {
         for (&name, tool) in &raw.tools {
             tool.closure(name, arch, false)?;
         }
+        kind.check_inventory(&raw, false)?;
         let early = serde_json::to_vec(&sample.early_tools)?;
         let mut entries: Vec<(&str, u32, &[u8])> = vec![
             ("obsr", 0o040755, b""),
@@ -2796,8 +2851,55 @@ mod tests {
 
     #[test]
     fn replay_both_architectures_checks_tool_availability_and_exact_overlay() -> Result<()> {
-        replay(serde_json::from_str(X86)?, Arch::X86_64)?;
-        replay(serde_json::from_str(ARM)?, Arch::Aarch64)
+        replay(
+            serde_json::from_str(X86)?,
+            Arch::X86_64,
+            InitrdCase::AllTools,
+        )?;
+        replay(
+            serde_json::from_str(ARM)?,
+            Arch::Aarch64,
+            InitrdCase::PartialTools,
+        )
+    }
+
+    #[test]
+    fn stock_leap_with_both_tools_needs_no_extraction() -> Result<()> {
+        replay(serde_json::from_str(X86)?, Arch::X86_64, InitrdCase::Leap)?;
+        let mut builtin: Replay = serde_json::from_str(X86)?;
+        builtin.modprobe_required = false;
+        builtin.early_tools = serde_json::json!({"mkfs_ext4": "/sbin/mkfs.ext4"});
+        replay(builtin, Arch::X86_64, InitrdCase::Leap)
+    }
+
+    #[test]
+    fn controlled_partial_tools_requires_both_tools_but_supplies_exactly_one() -> Result<()> {
+        let mut no_tools: Replay = serde_json::from_str(ARM)?;
+        let modprobe = no_tools
+            .tools
+            .remove(&ToolName::Modprobe)
+            .context("partial replay must contain modprobe")?;
+        let mut only_mkfs_required: Replay = serde_json::from_str(ARM)?;
+        only_mkfs_required.modprobe_required = false;
+        for sample in [no_tools, only_mkfs_required, serde_json::from_str(X86)?] {
+            let arch = sample.arch;
+            let error = replay(sample, arch, InitrdCase::PartialTools)
+                .expect_err("not a controlled partially complete initrd");
+            assert!(error.to_string().contains("exactly one usable tool"));
+        }
+        let mut shadows_modprobe: Replay = serde_json::from_str(ARM)?;
+        shadows_modprobe
+            .extraction
+            .tools
+            .insert(ToolName::Modprobe, modprobe);
+        let error = replay(shadows_modprobe, Arch::Aarch64, InitrdCase::PartialTools)
+            .expect_err("supplementing must not replace a usable initrd tool");
+        assert!(
+            error
+                .to_string()
+                .contains("extract only unavailable initrd tools")
+        );
+        Ok(())
     }
 
     #[test]
