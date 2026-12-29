@@ -17,7 +17,7 @@ use obsr_db::source::revisions::{PgSources, RevisionSelector, SourceRepository a
 use obsr_model::types::{Producer, TransferKind, TransferState};
 use obsr_source::srcstore::{self, release};
 use obsr_storage_client::ClientError;
-use obsr_storage_client::routes::TRANSFER_PREPARE_PATH;
+use obsr_storage_client::routes::TRANSFER_PREPARE_VIEWS_PATH;
 use obsr_storage_client::sign::{
     openpgp::verify_binary_detached,
     rpm::{RpmHeaders, header_signature},
@@ -209,7 +209,7 @@ async fn transfers_real_source_bytes_and_signed_rpm_to_two_release_targets_once(
                 .route_layer(middleware::from_fn(move |request: Request, next: Next| {
                     let reject_second_receipt = reject_second_receipt.clone();
                     async move {
-                        let is_prepare = request.uri().path() == TRANSFER_PREPARE_PATH;
+                        let is_prepare = request.uri().path() == TRANSFER_PREPARE_VIEWS_PATH;
                         let response = next.run(request).await;
                         if is_prepare
                             && response.status().is_success()
@@ -218,15 +218,20 @@ async fn transfers_real_source_bytes_and_signed_rpm_to_two_release_targets_once(
                             let decoded = to_bytes(response.into_body(), MAX_PACKAGE_JSON_BYTES)
                                 .await
                                 .expect("bounded target receipts");
+                            let mut prepared: serde_json::Value =
+                                serde_json::from_slice(&decoded).expect("prepared transfer");
                             let mut receipts: Vec<Receipt> =
-                                serde_json::from_slice(&decoded).expect("actual target receipts");
+                                serde_json::from_value(prepared["receipts"].take())
+                                    .expect("actual target receipts");
                             assert_eq!(
                                 receipts.len(),
                                 2,
                                 "stage both targets before injecting a failure"
                             );
                             receipts[1].files[0].binary_id = -1;
-                            axum::Json(receipts).into_response()
+                            prepared["receipts"] =
+                                serde_json::to_value(receipts).expect("encode modified receipts");
+                            axum::Json(prepared).into_response()
                         } else {
                             response
                         }
