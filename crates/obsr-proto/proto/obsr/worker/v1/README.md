@@ -597,6 +597,25 @@ that write grant the session is read-only. The server responds with
 `101 Switching Protocols` and the matching Upgrade headers; exchange raw
 BitBake protocol bytes over the upgraded TLS stream.
 
+For assignments with a nonempty `check_disabled_units`, the trusted worker
+relay must keep shared sstate and hash equivalence independent of the check
+policy. Before forwarding any affected cache operation, bind the attempt's
+selected test tasks and their transitive runqueue dependents to their exact
+sstate object keys (including sidecars) and task hashes. Keep their cache use
+attempt-local: do not forward shared sstate reads or writes, or shared hash
+equivalence lookups or reports, for those tasks in any domain. This also
+applies to hash stream lookups and output-hash lookups. Unaffected tasks
+retain normal domain-scoped access; `ignore_sstate` still forces a miss.
+
+Cache and hash endpoints authorize the operation and domain, not a recipe
+name or runqueue. They do not infer the affected set. Do not advertise
+`recipe-check-v1:yocto` for an executor that cannot reliably produce and
+enforce the binding. If the binding is incomplete or inconsistent for an
+attempt, fail it rather than forwarding unmatched operations or reporting a
+successful build. Integration tests must observe the shared endpoints and
+confirm no affected operations reach them while unaffected cache hits and
+reports still work.
+
 ### Resumable upload
 
 1. Call `BeginUpload` to get the staging `upload_url`, upload expiry, and

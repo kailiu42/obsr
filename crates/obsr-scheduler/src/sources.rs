@@ -23,7 +23,7 @@ use obsr_buildrecipe::spec::MAX_INPUT_BYTES;
 use obsr_db::advisory;
 use obsr_db::build::scheduling::{
     PackageBuildInput, PackageBuildRevision, ProjectBuildInputs, SchedulingTarget,
-    SourceUpdateState, load_project_build_inputs,
+    SourceUpdateState, load_check_rules, load_project_build_inputs,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
@@ -1654,6 +1654,30 @@ impl ProjectSnapshot {
                         .filter(|text| !text.is_empty()),
                 );
             }
+        }
+        if !matches!(selection, PackageSelection::All) {
+            // A named preview stops at the first project containing the source
+            // mother, in link order. An anonymous upload has no source mother.
+            let source = snapshot
+                .order
+                .last()
+                .and_then(|(id, _)| snapshot.projects.get_mut(id))
+                .and_then(|project| project.packages.first_mut());
+            let rules = load_check_rules(
+                &mut tx,
+                target.project_id,
+                source.as_ref().map(|package| package.package_id),
+            )
+            .await?;
+            if let Some(package) = source {
+                package.flags.extend(rules.package);
+            }
+            snapshot
+                .projects
+                .get_mut(&target.project_id)
+                .context("target project missing from source snapshot")?
+                .flags
+                .extend(rules.project);
         }
         tx.commit().await?;
         Ok(snapshot)

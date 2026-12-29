@@ -1460,7 +1460,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
   <specfile>_service:generated:debian.control</specfile>
   <file>_service:generated:debian.control</file>
   <versrel>unknown-1</versrel><bcnt>5</bcnt><release>1.deb.5</release>
-  <debuginfo>0</debuginfo>
+  <debuginfo>0</debuginfo><check>1</check>
   {PUBLIC_DEBIAN_BDEPS}
 </buildinfo>"#,
         ),
@@ -1476,7 +1476,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
                 Build-Depends: libalpha:any (>= 2:1.0~beta-1)\n";
     let expected = format!(
         r#"<buildinfo project="DebianRoot" repository="standard" package="app">
-  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check>
   {PUBLIC_DEBIAN_BDEPS}
 </buildinfo>"#,
     );
@@ -1504,7 +1504,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
         &unresolved,
         r#"<buildinfo project="DebianRoot" repository="standard" package="app">
   <arch>x86_64</arch><error>unresolvable: nothing provides missing-foreign</error>
-  <debuginfo>0</debuginfo>
+  <debuginfo>0</debuginfo><check>1</check>
 </buildinfo>"#,
     )?;
     assert_eq!(f.job_count(project).await?, 0);
@@ -1518,7 +1518,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
   <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
   <reason>new build</reason><needed>0</needed>
   <file>_service:generated:debian.control</file>
-  <versrel>unknown-1</versrel><bcnt>5</bcnt><release>1.deb.5</release>
+  <versrel>unknown-1</versrel><bcnt>5</bcnt><release>1.deb.5</release><check>1</check>
   <bdep name="pre" preinstall="1" vminstall="1" runscripts="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard" repoarch="x86_64" binary="pre_1-2_all.deb" package="pre"/>
   <bdep name="vm" vminstall="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard" repoarch="x86_64" binary="vm_1-2_all.deb" package="vm"/>
   <bdep name="libalpha" noinstall="1" epoch="2" version="1.0~rc1" release="2" arch="all" hdrmd5="fedcba9876543210fedcba9876543210" project="DebianInputs" repository="standard" repoarch="x86_64" binary="libalpha_1.0~rc1-2_all.deb" package="alpha-source"/>
@@ -1552,7 +1552,7 @@ projects:
             "single",
             "",
             r#"<buildinfo project="BuildRoot" repository="standard">
-  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check>
   <subpack>single</subpack>
   <path project="BuildRoot" repository="standard"/>
 </buildinfo>"#,
@@ -1561,7 +1561,7 @@ projects:
             "split",
             "",
             r#"<buildinfo project="BuildRoot" repository="standard">
-  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check>
   <subpack>split-core</subpack><subpack>split-tools</subpack>
   <path project="BuildRoot" repository="standard"/>
 </buildinfo>"#,
@@ -1570,7 +1570,7 @@ projects:
             "unpublished",
             "",
             r#"<buildinfo project="BuildRoot" repository="standard">
-  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check>
   <path project="BuildRoot" repository="standard"/>
 </buildinfo>"#,
         ),
@@ -1579,7 +1579,7 @@ projects:
             "Build-Depends: missing-foreign\n",
             r#"<buildinfo project="BuildRoot" repository="standard">
   <arch>x86_64</arch><error>unresolvable: nothing provides missing-foreign</error>
-  <debuginfo>0</debuginfo>
+  <debuginfo>0</debuginfo><check>1</check>
 </buildinfo>"#,
         ),
     ];
@@ -1679,7 +1679,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
   <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
   <specfile>PKGBUILD</specfile><file>PKGBUILD</file>
   <versrel>8.0-1</versrel><bcnt>1</bcnt><release>1.arch.1</release>
-  <debuginfo>0</debuginfo><subpack>app-docs</subpack><subpack>app-tools</subpack>
+  <debuginfo>0</debuginfo><check>1</check><subpack>app-docs</subpack><subpack>app-tools</subpack>
   {PUBLIC_ARCH_BDEPS}
 </buildinfo>"#,
         ),
@@ -1690,7 +1690,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
     let pkgbuild = b"pkgname=('app' 'app-tools')\npkgver=9.0\narch=('any')\ndepends=('helper')\n";
     let expected = format!(
         r#"<buildinfo project="ArchRoot" repository="standard">
-  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check>
   {PUBLIC_ARCH_BDEPS}
 </buildinfo>"#,
     );
@@ -1717,7 +1717,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
   <job>ArchRoot::standard::app-{OLD_SOURCE}</job><arch>x86_64</arch>
   <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
   <reason>new build</reason><needed>0</needed>
-  <file>PKGBUILD</file><versrel>8.0-1</versrel><bcnt>1</bcnt><release>1.arch.1</release>
+  <file>PKGBUILD</file><versrel>8.0-1</versrel><bcnt>1</bcnt><release>1.arch.1</release><check>1</check>
   <subpack>app-docs</subpack><subpack>app-tools</subpack>
   <bdep name="helper" version="1" release="2" arch="any" hdrmd5="0123456789abcdef0123456789abcdef" project="ArchInputs" repository="standard" repoarch="x86_64" binary="helper-1-2-any.pkg.tar.zst" package="helper-source"/>
   <path project="ArchRoot" repository="standard"/>
@@ -1729,7 +1729,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
     let pkgbuild = b"pkgname=app-tools\npkgver=9.0\narch=('any')\ndepends=('helper')\n";
     let expected = format!(
         r#"<buildinfo project="ArchRoot" repository="standard">
-  <arch>x86_64</arch><debuginfo>0</debuginfo><subpack>app-tools</subpack>
+  <arch>x86_64</arch><debuginfo>0</debuginfo><check>1</check><subpack>app-tools</subpack>
   {PUBLIC_ARCH_BDEPS}
 </buildinfo>"#,
     );

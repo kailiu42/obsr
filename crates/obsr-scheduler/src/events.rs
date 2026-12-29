@@ -970,7 +970,7 @@ mod tests {
         PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
     };
     use obsr_db::events::{EventConsumer, NewEvent, append};
-    use obsr_db::source::meta::{RepositoryPathKind, RepositoryPathSpec, RepositorySpec};
+    use obsr_db::source::meta::{FlagSpec, RepositoryPathKind, RepositoryPathSpec, RepositorySpec};
     use obsr_db::source::packages::{PackageRepository, PgPackages};
     use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
     use obsr_db::source::revisions::{
@@ -993,8 +993,8 @@ mod tests {
     };
     use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
-        Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName, Prp,
-        RepoName, RepoStateCode, Rev,
+        Attempt, BuildOutcome, FlagKind, FlagState, JobId, MultibuildName, PackageCode,
+        PackageName, ProjectName, Prp, RepoName, RepoStateCode, Rev,
     };
     use obsr_model::yocto::YoctoRole;
     use obsr_solv::Pool;
@@ -1584,6 +1584,103 @@ mod tests {
         assert_eq!(queue.pop(0), Some(child));
         assert_eq!(queue.pop(0), None);
         drop(conn);
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_meta_events_keep_queued_jobs_and_their_inputs() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let arch = &fixture.epoch.arch;
+        let mut state = ArchState::default();
+        let mut tx = pool.begin().await?;
+        let job = fixture.job(&mut tx, "pkg").await;
+        let lastcheck = json!({
+            "queued_inputs": { "pkg": {"job_id": job, "fingerprint": "v1:01"} }
+        });
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &PrpaStateUpdate {
+                    state: RepoStateCode::Building,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: BTreeMap::from([(
+                            "pkg".parse()?,
+                            PackageStatus {
+                                code: PackageCode::Scheduled,
+                                details: None,
+                            },
+                        )]),
+                    },
+                    lastcheck: Some(lastcheck.clone()),
+                },
+            )
+            .await?;
+        state.reload(&mut tx, arch).await?;
+        tx.commit().await?;
+
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = consumer(pool, arch).await?;
+        let mut queue = Lookat::default();
+        let project = &state.targets[&fixture.target.repository_id];
+        let project_id = project.project_id;
+        let project_name = project.project.clone();
+        for state_to_set in [FlagState::Disable, FlagState::Enable] {
+            let mut tx = pool.begin().await?;
+            let mut meta = PgProjects.load_meta(&mut tx, project_id).await?;
+            meta.children.flags = vec![FlagSpec {
+                kind: FlagKind::Check,
+                state: state_to_set,
+                repository: None,
+                arch: None,
+            }];
+            PgProjects.replace_meta(&mut tx, project_id, &meta).await?;
+            let event_id = append_payload(
+                &mut tx,
+                &ProjectChangedV1::new(project_name.clone(), ProjectChange::Meta),
+            )
+            .await?;
+            tx.commit().await?;
+            wait_for_event(&consumer, event_id).await?;
+            while process_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut BuildAverage::default(),
+            )
+            .await?
+            {}
+            assert_eq!(queue.pop(0), Some(fixture.target.repository_id));
+            let mut conn = pool.acquire().await?;
+            let stored = PgPrpaState
+                .load(&mut conn, &fixture.target)
+                .await?
+                .context("target checkpoint")?;
+            assert_eq!(stored.content.lastcheck.as_ref(), Some(&lastcheck));
+            let inputs = PgBuildJobs
+                .dispatch_inputs(&mut conn, job)
+                .await?
+                .context("queued build inputs")?;
+            assert_eq!(inputs.state, BuildJobState::Scheduled);
+            assert_eq!(inputs.job.attempt.get(), 0);
+            let payload: obsr_model::xml::BuildInfo = obsr_model::xml::from_str(&inputs.buildinfo)?;
+            assert_eq!(payload.check, None, "legacy queued job keeps its snapshot");
+        }
         drop(fixture);
         test.close().await;
         Ok(())

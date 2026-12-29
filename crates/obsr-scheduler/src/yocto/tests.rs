@@ -17,6 +17,7 @@ use obsr_db::source::{
 };
 use obsr_db::testing::{TestDb, expire_build_job_lease, terminate_advisory_lock_holder};
 use obsr_db::yocto::{
+    check_rules,
     config::{self, NewYoctoConfig},
     domains, rebuilds,
     tasks::{self, Completion, LeasedTask, TaskKind},
@@ -843,6 +844,25 @@ async fn assign(pool: &PgPool, id: JobId) -> Result<JobLease> {
     Ok(lease)
 }
 
+async fn package_check_rule(
+    tx: &mut PgTransaction<'_>,
+    target: &SchedulingTarget,
+    name: &str,
+    state: FlagState,
+) -> Result<()> {
+    let package = name.parse()?;
+    check_rules::lock_package(tx, target.project_id, &package)
+        .await?
+        .replace(&[FlagSpec {
+            kind: FlagKind::Check,
+            state,
+            repository: Some(target.repository.clone()),
+            arch: Some(target.target.arch.clone()),
+        }])
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     use std::collections::BTreeSet;
@@ -870,6 +890,22 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
                 .collect::<Result<_>>()?,
             missing: BTreeSet::new(),
         })
+    }
+
+    async fn invalid_probe(
+        options: &YoctoOptions,
+        domains: &[i64],
+        paths: BTreeSet<&LayerPath>,
+    ) -> Result<dispatch::Downloads> {
+        let mut downloads = probe(options, domains, paths).await?;
+        let tool = downloads
+            .inputs
+            .iter()
+            .find(|input| input.path == "tool.tar")
+            .context("tool download")?
+            .clone();
+        downloads.inputs.push(tool);
+        Ok(downloads)
     }
 
     async fn settle(
@@ -1039,8 +1075,37 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
     changed[3]["missing_sstate"] = json!(["do_compile"]);
     let (view, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
     let input = frozen_context(pool, &view).await?;
+    let mut tx = pool.begin().await?;
+    package_check_rule(&mut tx, &composition.target, "base", FlagState::Disable).await?;
+    package_check_rule(&mut tx, &composition.target, "tool", FlagState::Disable).await?;
+    tx.commit().await?;
     dispatch
-        .run(&view, input, &plan, Recheck::Idle, probe)
+        .run(&view, input.clone(), &plan, Recheck::Idle, invalid_probe)
+        .await?;
+    let mut conn = pool.acquire().await?;
+    assert!(
+        yocto_control_jobs(&mut conn, target, None, 10)
+            .await?
+            .is_empty()
+    );
+    drop(conn);
+    let rejected = composition.status(pool).await?.content;
+    for unit in ["base", "tool:native"] {
+        let status = &rejected.packstatus.packages[&unit.parse::<MultibuildName>()?];
+        assert_eq!(status.code, PackageCode::Failed);
+        assert_eq!(
+            status.details.as_deref(),
+            Some("invalid Yocto job specification")
+        );
+    }
+    dispatch
+        .run(
+            &composition.snapshot(pool).await?,
+            input,
+            &plan,
+            Recheck::Idle,
+            probe,
+        )
         .await?;
     let mut conn = pool.acquire().await?;
     let jobs = yocto_control_jobs(&mut conn, target, None, 10).await?;
@@ -1076,6 +1141,10 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             [pn]
         );
         assert!(job.task_spec.ignore_sstate.is_empty());
+        assert_eq!(
+            job.task_spec.check_disabled_units,
+            [unit.parse::<MultibuildName>()?]
+        );
         let [input] = job.task_spec.inputs.as_slice() else {
             anyhow::bail!("precise job must only freeze its own download");
         };
@@ -1149,6 +1218,10 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
         anyhow::bail!("the adapter job only needs base's missing sstate source");
     };
     assert_eq!(closure_input.path, "base.tar");
+    assert_eq!(
+        job.task_spec.check_disabled_units,
+        ["base".parse::<MultibuildName>()?, "tool:native".parse()?]
+    );
     drop(conn);
     settle(pool, target, &job, &[("adapter", next_signature)]).await?;
     composition.check(pool, epoch).await?;
@@ -1176,6 +1249,10 @@ async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
             .context("execution")?
             .targets,
         ["virtual/kernel"]
+    );
+    assert_eq!(
+        job.task_spec.check_disabled_units,
+        ["base".parse::<MultibuildName>()?, "tool:native".parse()?]
     );
     settle(pool, target, &job, &[("kernel", next_signature)]).await?;
     composition.check(pool, epoch).await?;
@@ -1226,7 +1303,12 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     ) -> Result<dispatch::Downloads> {
         assert_eq!(
             paths.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
-            ["missing.tar", "present.tar", "uninative/checksum/tool.tar"],
+            [
+                "missing-dependency.tar",
+                "missing.tar",
+                "present.tar",
+                "uninative/checksum/tool.tar",
+            ],
         );
         assert_eq!(domains.len(), 2);
         Ok(dispatch::Downloads {
@@ -1236,7 +1318,12 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
                 path: "present.tar".into(),
                 sha256: DIGEST.parse()?,
             }],
-            missing: ["missing.tar".into(), "uninative/checksum/tool.tar".into()].into(),
+            missing: [
+                "missing-dependency.tar".into(),
+                "missing.tar".into(),
+                "uninative/checksum/tool.tar".into(),
+            ]
+            .into(),
         })
     }
 
@@ -1245,15 +1332,16 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     let fixture = Fixture::new(test.db()).await;
     let composition = Composition::new(pool, &fixture).await?;
     initialize(pool, &composition, &fixture.epoch).await?;
-    let mut kernel = planned_unit("kernel", "linux-yocto", &["boot"]);
+    let mut kernel = planned_unit("kernel", "linux-yocto", &["boot:native"]);
     kernel["missing_sstate"] = json!(["do_compile"]);
     kernel["downloads"] = json!([
         {"filename": "present.tar", "source_uri": "https://example.test/present.tar"},
         {"filename": "missing.tar", "source_uri": "https://example.test/missing.tar"},
     ]);
-    let mut boot = planned_unit("boot", "boot", &[]);
+    let mut boot = planned_unit("boot:native", "boot-native", &[]);
+    boot["missing_sstate"] = json!(["do_compile"]);
     boot["downloads"] = json!([
-        {"filename": "unused.tar", "source_uri": "https://example.test/unused.tar"},
+        {"filename": "missing-dependency.tar", "source_uri": "https://example.test/boot.tar"},
         {"filename": "uninative/checksum/tool.tar", "source_uri": "https://example.test/tool.tar"},
     ]);
     let (installed, plan) =
@@ -1289,6 +1377,15 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
         Completion::Failed(&json!({"code":"fetch_failed"})),
     )
     .await?;
+    sqlx::query(
+        "INSERT INTO flags (project_id, kind, state, position)
+         VALUES ($1, 'check', 'disable', 0)",
+    )
+    .bind(composition.target.project_id)
+    .execute(&mut *tx)
+    .await?;
+    // The rule belongs to the logical mother, not the virtual target or BitBake PN.
+    package_check_rule(&mut tx, &composition.target, "kernel", FlagState::Enable).await?;
     tx.commit().await?;
     dispatch
         .run(&installed, input.clone(), &plan, Recheck::Idle, probe)
@@ -1298,6 +1395,10 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     assert_eq!(job.task_spec.inputs[0].path, "present.tar");
     assert_eq!(job.task_spec.inputs[0].sha256.as_str(), DIGEST);
     assert_eq!(job.task_spec.inputs[0].domain, parent.id);
+    assert_eq!(
+        job.task_spec.check_disabled_units,
+        ["boot:native".parse::<MultibuildName>()?]
+    );
     assert_eq!(
         job.task_spec.execution.context("execution")?.domain_chain,
         [input.domain_id, parent.id]
@@ -1309,6 +1410,13 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
             .is_empty()
     );
     tx.rollback().await?;
+    let mut tx = pool.begin().await?;
+    package_check_rule(&mut tx, &composition.target, "boot", FlagState::Enable).await?;
+    tx.commit().await?;
+    assert_eq!(
+        composition.job(pool).await?.task_spec.check_disabled_units,
+        ["boot:native".parse::<MultibuildName>()?]
+    );
     drop(fixture);
     test.close().await;
     Ok(())

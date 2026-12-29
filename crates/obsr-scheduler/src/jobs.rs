@@ -3,7 +3,7 @@ use std::{fmt::Write as _, io, num::NonZeroU32};
 
 use crate::{
     buildinfo,
-    core::score::dispatch_score,
+    core::{flags, score::dispatch_score},
     meta::JobMeta,
     sources::{Prepared, PreparedPackage, recipe_format},
 };
@@ -11,9 +11,10 @@ use anyhow::{Context, Result, anyhow};
 use md5::{Digest, Md5};
 use obsr_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
 use obsr_db::build::{
-    SchedulerEpoch, Target,
+    SchedulerEpoch,
     history::next_bcnt,
     jobs::{NewBuildJob, PgBuildJobs},
+    scheduling::{SchedulingTarget, load_check_rules},
 };
 use obsr_model::{
     types::{JobId, MultibuildName, ProjectName, Prp, RevSpec, SrcMd5},
@@ -86,6 +87,7 @@ impl QueuedConfig {
     ) -> Result<String> {
         // Hash only worker/build inputs. Keep out enqueue-time fields and
         // observations such as the last build's subpackages or queue fanout.
+        // Recipe checks are execution-only and must not refresh a queued job.
         let inputs = QueuedInputs {
             source_project,
             srcmd5: info.srcmd5.as_ref(),
@@ -147,7 +149,7 @@ impl io::Write for HashWriter {
 
 pub(crate) struct Writer<'a> {
     pub epoch: &'a SchedulerEpoch,
-    pub target: &'a Target,
+    pub target: &'a SchedulingTarget,
     pub prepared: &'a Prepared,
     pub config: &'a QueuedConfig,
     pub sign: bool,
@@ -171,12 +173,18 @@ impl Writer<'_> {
             .context("recipe has no source digest")?;
         let job = job_name(self.prepared.target.prp(), name, srcmd5);
         let versrel = info.versrel.as_deref().context("recipe has no versrel")?;
-        let bcnt = next_bcnt(tx, self.target, name, versrel).await?;
+        let bcnt = next_bcnt(tx, &self.target.target, name, versrel).await?;
         let count = u64::try_from(bcnt)?;
         info.bcnt = Some(count);
         info.job = Some(job.clone());
         info.reason = Some(reason.to_owned());
         info.readytime = Some(self.now.try_into()?);
+        let rules = load_check_rules(tx, self.target.project_id, Some(producer_id)).await?;
+        info.check = Some(flags::check(
+            &self.prepared.target,
+            &rules.project,
+            &rules.package,
+        ));
         let recipe = package
             .recipe
             .as_ref()
@@ -209,7 +217,7 @@ impl Writer<'_> {
                 NewBuildJob {
                     recipe_type: recipe_format(recipe.kind).map(RepositoryFormat::recipe),
                     recipe_max_jobs: self.config.max_jobs,
-                    target: self.target,
+                    target: &self.target.target,
                     package_name: name,
                     job_name: &job,
                     srcmd5,
@@ -262,6 +270,7 @@ mod tests {
         info.release = Some("1.3".to_owned());
         info.job = Some("Base::standard::pkg".to_owned());
         info.reason = Some("rebuild".to_owned());
+        info.check = Some(false);
         assert_eq!(
             old.input_fingerprint(&info, &project, format, false)?,
             before

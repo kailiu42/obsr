@@ -3,6 +3,8 @@ mod common;
 
 #[path = "scenario/dispatch_tail.rs"]
 mod dispatch_tail;
+#[path = "scenario/recipe_check.rs"]
+mod recipe_check;
 
 use std::{collections::BTreeSet, time::Duration};
 

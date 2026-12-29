@@ -32,6 +32,7 @@ use obsr_model::yocto::{
     YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
 };
 use obsr_proto::capability::{StorageAccess, VerifiedCapability};
+use obsr_proto::recipe_check::RecipeCheckFormat;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
@@ -39,7 +40,7 @@ use obsr_proto::worker::v1::{
     ExecutionClass, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted, Ready,
     ResourceTelemetry, ResourceVector, YoctoBuildOutput,
 };
-use obsr_proto::yocto::validate_task;
+use obsr_proto::yocto::{validate_task, validate_task_for_session};
 use obsr_proto::{
     MAX_MESSAGE_BYTES, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION,
 };
@@ -150,13 +151,14 @@ impl Composition {
     }
 
     async fn schedule(&self, fixture: &Fixture, count: usize) -> anyhow::Result<Vec<JobId>> {
-        self.schedule_with(fixture, count, |_| {}).await
+        self.schedule_with(fixture, count, false, |_| {}).await
     }
 
     async fn schedule_with(
         &self,
         fixture: &Fixture,
         count: usize,
+        disable_first_unit_checks: bool,
         edit: impl FnOnce(&mut YoctoExecution),
     ) -> anyhow::Result<Vec<JobId>> {
         let mut tx = fixture.db().pool().begin().await?;
@@ -247,7 +249,11 @@ impl Composition {
                 sha256: B.parse()?,
             }],
             ignore_sstate: vec!["recipe-0".into()],
-            check_disabled_units: Vec::new(),
+            check_disabled_units: if disable_first_unit_checks {
+                vec![units[0].unit.clone()]
+            } else {
+                Vec::new()
+            },
         };
         let jobs = if let [unit] = units.as_slice() {
             enqueue_wave(
@@ -825,12 +831,54 @@ fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyh
 }
 
 #[tokio::test]
+async fn resuming_yocto_with_disabled_units_requires_the_current_capability() -> anyhow::Result<()>
+{
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let job = composition.schedule_with(&fixture, 1, true, |_| {}).await?[0];
+    let replica = fixture.replica(None).await;
+    let mut profile = yocto_worker("dedicated", ExecutionClass::Kvm);
+    profile
+        .capabilities
+        .push(RecipeCheckFormat::Yocto.capability().into());
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    let assignment = assign(&mut worker).await;
+    assert_eq!(assignment.job_id, job.get().cast_unsigned());
+    assert!(assignment.buildinfo.is_empty());
+    let task = assignment.yocto_task.as_ref().expect("typed assignment");
+    assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
+    validate_task_for_session(task, profile.protocol_revision, |cap| {
+        profile.capabilities.iter().any(|entry| entry == cap)
+    })?;
+
+    let mut downgraded = yocto_worker("dedicated", ExecutionClass::Kvm);
+    downgraded.resume.push(resume(&assignment));
+    let (mut unsupported, _) = replica.connect(WORKER_BEARER, downgraded).await;
+    let Reply::CancelJob(cancel) = reply(&mut unsupported).await else {
+        panic!("baseline Yocto capability must not suffice to resume this attempt");
+    };
+    assert_eq!(cancel.job_id, assignment.job_id);
+    assert_eq!(cancel.mode, CancelMode::Discard as i32);
+
+    profile.resume.push(resume(&assignment));
+    let (mut successor, _) = replica.connect(WORKER_BEARER, profile).await;
+    let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
+        panic!("a worker retaining the recipe capability can resume");
+    };
+    assert_eq!(renewed.attempt, assignment.attempt);
+    assert_eq!(renewed.lease_id, assignment.lease_id + 1);
+    drop((worker, unsupported, successor, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_source_route_releases_the_lease_without_offering_the_job() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     let missing = "obsr:missing-source".parse()?;
     let id = composition
-        .schedule_with(&fixture, 1, |execution| {
+        .schedule_with(&fixture, 1, false, |execution| {
             execution.bitbake.project = missing;
         })
         .await?[0];

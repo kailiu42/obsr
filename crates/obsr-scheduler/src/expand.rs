@@ -715,6 +715,11 @@ pub(crate) fn expand_buildinfo(
         };
         let debuginfo = package_debuginfo(input, package, project_debuginfo(input));
         info.debuginfo = debuginfo.then_some(true);
+        info.check = Some(flags::check(
+            &input.target,
+            &input.project_flags,
+            &package.flags,
+        ));
         if !options.upload && package.recipe_excluded(input.target.arch(), &input.config) {
             info.error = Some("excluded".into());
         } else if let Err(error) = version {

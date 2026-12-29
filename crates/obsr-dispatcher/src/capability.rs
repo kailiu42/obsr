@@ -12,7 +12,7 @@ use obsr_db::yocto::results::{self, YoctoJobUnit};
 use obsr_model::{
     types::{Arch, JobId, LeaseId, ProjectName, Prp, SrcMd5},
     xml::{
-        self, BuildInfo,
+        BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
     },
     yocto::YoctoExecution,
@@ -95,12 +95,10 @@ impl Grants {
         worker: &str,
         lease: JobLease,
         deadline: OffsetDateTime,
-        buildinfo: &str,
+        buildinfo: &BuildInfo,
         project_boot_capable: bool,
         followup: bool,
     ) -> Result<Self, Status> {
-        let buildinfo: BuildInfo =
-            xml::from_str(buildinfo).map_err(|_| Status::internal("invalid job buildinfo"))?;
         if !followup
             && (buildinfo.followupfile.is_some()
                 || buildinfo.followupsteps.is_some_and(|step| step != 0))
@@ -114,7 +112,7 @@ impl Grants {
             lease,
             g.0.clock.now(),
             deadline,
-            &buildinfo,
+            buildinfo,
             project_boot_capable,
         )?;
         if followup {
@@ -571,6 +569,7 @@ mod tests {
 
     use std::fmt::Write as _;
 
+    use obsr_model::xml;
     use obsr_proto::capability::StorageAccess;
     use tonic::Code;
 
