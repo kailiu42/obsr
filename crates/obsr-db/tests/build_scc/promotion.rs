@@ -6,6 +6,7 @@ use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceM
 use obsr_db::build::scc::{lock_targets, promotion::PromotionInstall};
 use obsr_db::events::NewEvent;
 use obsr_db::sign::{PgSignTaskQueue, SignOutcome, SignedFile, SignedFormat, SignedOutputs};
+use obsr_model::scc::Generation;
 use obsr_model::types::Attempt;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
@@ -230,6 +231,286 @@ async fn stable(
     .fetch_optional(connection)
     .await?
     .map(ViewRevision))
+}
+
+async fn seed_old_promotion_slot(
+    tx: &mut PgTransaction<'_>,
+    run: i64,
+    result: &str,
+    input_view: Option<ViewRevision>,
+    manifest: &[ResultFile],
+) -> TestResult<JobAttempt> {
+    let id = sqlx::query_scalar(
+        "WITH member AS (
+             SELECT m.*, p.repo_shard_id
+             FROM scc_member m JOIN repositories r ON r.id = m.repository_id
+             JOIN projects p ON p.id = r.project_id WHERE m.run_id = $1
+         ), job AS (
+             INSERT INTO build_jobs
+                 (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
+                  versrel, bcnt, buildinfo, epoch, scc_generation, state, result, attempt,
+                  manifest, manifest_digest, committed_lease_id, committed_at, finished_at)
+             SELECT repository_id, arch, member, repo_shard_id, member, repeat('0',32),
+                 '1-1', 1, '<buildinfo/>', 1, generation, 'done', $2, 1,
+                 $3::jsonb, sha256(convert_to(jsonb_build_array($2::text, $3::jsonb)::text, 'UTF8')),
+                 nextval('build_job_lease_seq'), now(), now()
+             FROM member RETURNING id, repository_id, arch, package_name, scc_generation
+         ), input AS (
+             INSERT INTO scc_job_input (job_id, repository_id, arch, member, actual_ref)
+             SELECT id, repository_id, arch, package_name, $4 FROM job RETURNING job_id
+         )
+         INSERT INTO scc_slot
+             (repository_id, arch, generation, member, wave, job_id, input_view,
+              outcome, promotion_no_files)
+         SELECT repository_id, arch, scc_generation, package_name,
+             CASE WHEN $5::bigint IS NULL THEN 1 ELSE 2 END, id, $5,
+             'succeeded', jsonb_array_length($3::jsonb) = 0
+         FROM job JOIN input ON input.job_id = job.id RETURNING scc_slot.job_id",
+    )
+    .bind(run)
+    .bind(result)
+    .bind(sqlx::types::Json(manifest))
+    .bind(sqlx::types::Json(artifact("inputs/legacy-promotion")))
+    .bind(input_view.map(|view| view.0))
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(JobAttempt {
+        id: JobId::new(id),
+        attempt: Attempt::new(1),
+    })
+}
+
+#[tokio::test]
+async fn promotion_upgrade_requires_evidence_for_old_fileless_slots() -> TestResult {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let db = TestDb::empty().await;
+    let pool = db.db().pool();
+    MIGRATOR.run_to(20261229000600, pool).await?;
+    let (target, project) = seed(pool).await?;
+    let leader = LeaderElector::new(db.db())
+        .acquire(ELECTION, "scc-promotion-upgrade-test")
+        .await?
+        .expect("own scheduler election");
+    let epoch = SchedulerEpoch {
+        arch: target.arch.clone(),
+        epoch: leader.epoch(),
+    };
+    let mut tx = pool.begin().await?;
+    let policy = write_policy(
+        &mut tx,
+        project,
+        PolicyRevision(0),
+        PolicyOptions {
+            mode: Some(PolicyMode::Bounded),
+            max_waves: Some(WaveLimit::try_from(2)?),
+            ..PolicyOptions::default()
+        },
+        &"scheduler-test".parse()?,
+    )
+    .await?;
+    // Current ledger::start requires the freeze table, so persist the old ledger directly.
+    let generation = Generation(
+        sqlx::query_scalar(
+            "INSERT INTO scc_generation
+                 (repository_id, arch, policy_revision, effective_policy_revision, policy, wave_limit)
+             VALUES ($1, $2, $3, $4, $5, 2) RETURNING id",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(policy.revision.0)
+        .bind(policy.effective_revision.0)
+        .bind(sqlx::types::Json(&policy.effective))
+        .fetch_one(&mut *tx)
+        .await?,
+    );
+    let manifest = [ResultFile {
+        name: "report.txt".into(),
+        size: 42,
+        sha256: "ab".repeat(32).parse()?,
+        md5: meta_md5(META),
+    }];
+    let mut cases = Vec::with_capacity(3);
+    for (name, result, purge) in [
+        ("empty", "succeeded", false),
+        ("purged", "unchanged", true),
+        ("unchanged", "unchanged", false),
+    ] {
+        let previous = if result == "unchanged" {
+            Some(
+                views::create_view(
+                    &mut tx,
+                    &target,
+                    ViewKind::Candidate,
+                    None,
+                    &artifact("manifests/legacy-original"),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let candidate =
+            views::create_view(&mut tx, &target, ViewKind::Candidate, None, &artifact(name))
+                .await?;
+        let wave = if previous.is_some() { 2_i16 } else { 1_i16 };
+        let revision = i64::from(wave) * 3 - 1;
+        let id = sqlx::query_scalar(
+            "WITH run AS (
+                 INSERT INTO scc_run
+                     (repository_id, arch, generation, component, graph_hash, wave,
+                      revision, candidate_view)
+                 VALUES ($1, $2, $3, $4, $4, $5, $6, $7) RETURNING id
+             ), member AS (
+                 INSERT INTO scc_member (repository_id, arch, generation, run_id, member)
+                 SELECT $1, $2, $3, id, $4 FROM run
+             ), owner AS (
+                 INSERT INTO scc_candidate_owner (repository_id, arch, generation, run_id, revision)
+                 SELECT $1, $2, $3, id, v.revision
+                 FROM run CROSS JOIN (VALUES ($7::bigint), ($8::bigint)) AS v(revision)
+                 WHERE v.revision IS NOT NULL
+             )
+             SELECT id FROM run",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(generation.0)
+        .bind(name)
+        .bind(wave)
+        .bind(revision)
+        .bind(candidate.0)
+        .bind(previous.map(|view| view.0))
+        .fetch_one(&mut *tx)
+        .await?;
+        let original = if let Some(previous) = previous {
+            let job = seed_old_promotion_slot(&mut tx, id, "succeeded", None, &manifest).await?;
+            let package_id: i64 = sqlx::query_scalar(
+                "WITH package AS (
+                     INSERT INTO packages (project_id, name) VALUES ($1, $2) RETURNING id
+                 ), binding AS (
+                     INSERT INTO build_job_producers (job_id, package_id)
+                     SELECT $3, id FROM package RETURNING package_id
+                 ), receipt AS (
+                     INSERT INTO scc_private_receipt
+                         (job_id, repository_id, arch, generation, member, attempt, package_id,
+                          origin_run_id, authorized_run_id, candidate_revision)
+                     SELECT s.job_id, s.repository_id, s.arch, s.generation, s.member, j.attempt,
+                         b.package_id, $4, $4, $5
+                     FROM scc_slot s JOIN build_jobs j ON j.id = s.job_id CROSS JOIN binding b
+                     WHERE s.job_id = $3 RETURNING job_id
+                 ), output AS (
+                     INSERT INTO scc_private_receipt_file (job_id, filename, sha256, size)
+                     SELECT job_id, $6, $7, $8 FROM receipt
+                 )
+                 SELECT id FROM package",
+            )
+            .bind(project)
+            .bind(name)
+            .bind(job.id.get())
+            .bind(id)
+            .bind(previous.0)
+            .bind(&manifest[0].name)
+            .bind(manifest[0].sha256.as_str())
+            .bind(i64::try_from(manifest[0].size)?)
+            .fetch_one(&mut *tx)
+            .await?;
+            Some((job, package_id))
+        } else {
+            None
+        };
+        let latest = seed_old_promotion_slot(&mut tx, id, result, previous, &[]).await?;
+        if purge {
+            // Job retention leaves the spent slot behind but removes its outcome evidence.
+            sqlx::query("DELETE FROM build_jobs WHERE id = $1")
+                .bind(latest.id.get())
+                .execute(&mut *tx)
+                .await?;
+        }
+        cases.push((
+            name.parse::<MultibuildName>()?,
+            RunVersion {
+                id,
+                generation,
+                revision,
+            },
+            candidate,
+            original,
+            result == "unchanged" && !purge,
+        ));
+    }
+    tx.commit().await?;
+    MIGRATOR.run(pool).await?;
+
+    for (member, run, candidate, original, promotes) in cases {
+        let mut tx = pool.begin().await?;
+        let request = original.map(|(job, _)| PromotionInstall {
+            member: &member,
+            job,
+        });
+        let output = if let Some(request) = request {
+            let output = file(request.job, &manifest[0].name, "ab")?;
+            lock_targets(&mut tx, &epoch, std::slice::from_ref(&target)).await?;
+            PgBinaries
+                .replace_package_results(
+                    &mut tx,
+                    &target,
+                    &member.as_str().parse()?,
+                    std::slice::from_ref(&output),
+                    None,
+                )
+                .await?;
+            Some(output)
+        } else {
+            None
+        };
+        let result = ledger::promote(
+            &mut tx,
+            &epoch,
+            &target,
+            guard(run, None),
+            candidate,
+            request.as_slice(),
+            None,
+        )
+        .await;
+        if promotes {
+            result?;
+            let (job, package_id) = original.expect("unchanged wave has its original receipt");
+            let output = output.expect("original artifact installed for promotion");
+            let binary_id = sqlx::query_scalar(
+                "SELECT id FROM binaries WHERE repository_id = $1 AND arch = $2 AND package_name = $3",
+            )
+            .bind(target.repository_id)
+            .bind(target.arch.as_str())
+            .bind(member.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            let evidence = BinaryEvidence {
+                binary_id,
+                target: &target,
+                producer: &member,
+                sha256: &output.sha256,
+                size: output.size,
+                job: Some(job),
+            };
+            assert_eq!(
+                PgBinaryProvenance.verify(&mut tx, &[evidence]).await?,
+                [ProvenanceMatch::Verified { package_id, job }],
+            );
+            tx.commit().await?;
+            let mut conn = pool.acquire().await?;
+            assert_eq!(stable(&mut conn, &target).await?, Some(candidate));
+        } else {
+            assert!(
+                matches!(result, Err(SccError::InvalidInput)),
+                "{member} must not bypass a missing receipt: {result:?}",
+            );
+            assert_eq!(stable(&mut tx, &target).await?, None);
+            tx.rollback().await?;
+        }
+    }
+    drop(leader);
+    db.close().await;
+    Ok(())
 }
 
 #[tokio::test]
