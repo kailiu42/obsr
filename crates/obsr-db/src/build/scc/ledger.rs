@@ -8,6 +8,7 @@ pub use inputs::{
     record_actual_inputs, record_suppression, suppressed,
 };
 pub use settlement::{Completion, CompletionStatus, retire_terminal, settle};
+pub(in crate::build) use settlement::{apply_outcome, audit_late_completion, import_slot};
 
 use obsr_model::events::{EventPayload, SccRunStoppedV1};
 use obsr_model::scc::{

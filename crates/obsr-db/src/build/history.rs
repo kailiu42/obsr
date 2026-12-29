@@ -718,18 +718,59 @@ pub(super) enum Settlement {
     ImportFailed,
 }
 
-/// Records a settlement after the same transaction has advanced the attempt.
+pub(super) struct SettlementHistory {
+    project_name: String,
+    repository_name: String,
+    arch: String,
+    package_name: String,
+    code: String,
+}
+
+/// Records a public settlement after the same transaction has advanced the attempt.
 pub(super) async fn record_settlement(
     tx: &mut PgTransaction<'_>,
     job: i64,
     attempt: i32,
     settlement: Settlement,
 ) -> Result<(), BuildError> {
+    let row = write_settlement(tx, job, attempt, settlement).await?;
+    let target = Prpa::new(
+        row.project_name.parse()?,
+        row.repository_name.parse()?,
+        row.arch.parse()?,
+    );
+    let event = BuildFinishedV1::new(
+        target,
+        row.package_name.parse()?,
+        JobId::new(job),
+        Attempt::new(u32::try_from(attempt).map_err(|_| BuildError::InvalidInput)?),
+        BuildOutcome::from(row.code),
+    );
+    events::append(
+        tx,
+        &NewEvent {
+            kind: BuildFinishedV1::TYPE,
+            version: BuildFinishedV1::VERSION as i16,
+            payload: &serde_json::to_value(event)?,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Writes settlement history without publishing an outbox event.
+pub(super) async fn write_settlement(
+    tx: &mut PgTransaction<'_>,
+    job: i64,
+    attempt: i32,
+    settlement: Settlement,
+) -> Result<SettlementHistory, BuildError> {
     let (state, code_override) = match settlement {
         Settlement::Imported => ("done", None),
         Settlement::ImportFailed => ("failed", Some("failed")),
     };
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        SettlementHistory,
         r#"INSERT INTO build_job_history (
                project_name, repository_name, arch, package_name, job_id, attempt, rev,
                srcmd5, verifymd5, versrel, bcnt, reason, ready_at, started_at, finished_at,
@@ -750,8 +791,7 @@ pub(super) async fn record_settlement(
     .fetch_one(&mut **tx)
     .await?;
 
-    let outcome = BuildOutcome::from(row.code);
-    if outcome == BuildOutcome::Succeeded {
+    if row.code == "succeeded" {
         sqlx::query!(
             "INSERT INTO build_history (
                  repository_id, arch, package_name, job_id, attempt, versrel, bcnt,
@@ -770,28 +810,7 @@ pub(super) async fn record_settlement(
         .await?;
     }
 
-    let target = Prpa::new(
-        row.project_name.parse()?,
-        row.repository_name.parse()?,
-        row.arch.parse()?,
-    );
-    let event = BuildFinishedV1::new(
-        target,
-        row.package_name.parse()?,
-        JobId::new(job),
-        Attempt::new(u32::try_from(attempt).map_err(|_| BuildError::InvalidInput)?),
-        outcome,
-    );
-    events::append(
-        tx,
-        &NewEvent {
-            kind: BuildFinishedV1::TYPE,
-            version: BuildFinishedV1::VERSION as i16,
-            payload: &serde_json::to_value(event)?,
-        },
-    )
-    .await?;
-    Ok(())
+    Ok(row)
 }
 
 #[cfg(test)]

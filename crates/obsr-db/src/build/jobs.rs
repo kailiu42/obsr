@@ -33,12 +33,14 @@ use crate::sign::{SignedFormat, SignedOutputs};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
+mod imports;
 mod reads;
 mod retry;
 mod saved;
 mod sysrq;
 mod waiting;
 mod yocto;
+pub use imports::{ClaimedImport, ImportKey, ImportOwnership, PrivateImport};
 pub use reads::{
     ActiveJob, BuildingJob, ControlJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants,
     control_jobs, lock_control_job, yocto_control_jobs,
@@ -687,7 +689,10 @@ pub trait BuildJobRepository: Sync {
         lease: JobLease,
     ) -> impl Future<Output = Result<(), BuildError>> + Send;
 
-    /// Locks up to `limit` committed package jobs for one shard until the transaction ends.
+    /// Locks up to `limit` ordinary committed package jobs for one shard.
+    ///
+    /// Writers that need a repository lock should use [`PgBuildJobs::discover_imports`]
+    /// and [`PgBuildJobs::claim_import`] instead. Bounded jobs require that path.
     fn claim_imports(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -1016,7 +1021,7 @@ impl PgBuildJobs {
 
     /// Finishes a claimed import and records the exact indexed files for a bound success.
     ///
-    /// Call in the `claim_imports` transaction, after replacing the producer's result
+    /// Call in the ordinary import transaction, after replacing the producer's result
     /// with `files`. Supply the final files (including signing outputs) with the build
     /// attempt as their origin. A failed build or an empty successful result uses
     /// an empty slice. A legacy, unbound job settles without evidence.
@@ -1470,48 +1475,7 @@ impl BuildJobRepository for PgBuildJobs {
         shard: i64,
         limit: u32,
     ) -> Result<Vec<BuildImport>, BuildError> {
-        let rows = sqlx::query!(
-            r#"SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,
-                   j.srcmd5, j.verifymd5, j.meta, j.meta_md5,
-                   j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>",
-                   t.attempt AS "sign_attempt?", t.key_fingerprint AS "key_fingerprint?",
-                   t.signed_outputs::text AS "signed_outputs?"
-               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
-               LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt
-                   AND t.state = 'succeeded'
-               WHERE j.repo_shard_id = $1 AND j.kind = 'package' AND j.state = 'finished'
-               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED"#,
-            shard,
-            i64::from(limit),
-        )
-        .fetch_all(&mut **tx)
-        .await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(BuildImport {
-                    job: from_db_attempt(row.id, row.attempt)?,
-                    target: Target {
-                        repository_id: row.repository_id,
-                        arch: row.arch.try_into()?,
-                    },
-                    package_name: row.package_name.try_into()?,
-                    job_name: row.job_name,
-                    srcmd5: row.srcmd5.try_into()?,
-                    verifymd5: row.verifymd5.map(SrcMd5::try_from).transpose()?,
-                    meta: row.meta,
-                    meta_md5: row.meta_md5.map(Md5::try_from).transpose()?,
-                    outcome: row.result.into(),
-                    manifest: row.manifest.0,
-                    key_fingerprint: row.key_fingerprint,
-                    sign_attempt: row.sign_attempt,
-                    signed_outputs: row.signed_outputs.ok_or("missing signed files").and_then(
-                        |text| {
-                            serde_json::from_str(&text).map_err(|_| "malformed signing manifest")
-                        },
-                    ),
-                })
-            })
-            .collect()
+        imports::claim_ordinary(tx, shard, limit).await
     }
 
     async fn mark_imported(
@@ -1679,15 +1643,16 @@ async fn settle_import(
 
     let (id, attempt) = job.db()?;
     let mut import = tx.begin().await?;
-    let needs_evidence = sqlx::query_scalar!(
-        r#"UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
+    let needs_evidence: bool = sqlx::query_scalar(
+        "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
            WHERE id = $1 AND attempt = $2 AND kind = 'package' AND state = 'finished'
+             AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = build_jobs.id)
            RETURNING (result = 'succeeded' AND EXISTS (
                SELECT FROM build_job_producers p WHERE p.job_id = build_jobs.id
-           )) AS "needs_evidence!""#,
-        id,
-        attempt,
+           ))",
     )
+    .bind(id)
+    .bind(attempt)
     .fetch_optional(&mut *import)
     .await
     .map_err(job_write)?
@@ -1955,18 +1920,20 @@ async fn fail_job(
     reason: &str,
     arch: Option<&Arch>,
 ) -> Result<(), BuildError> {
-    let updated = sqlx::query!(
+    let updated = sqlx::query(
         "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,
              finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()
          WHERE id = $1 AND attempt = $2 AND state = $3
-             AND (state <> 'finished' OR kind = 'package')
+             AND (state <> 'finished' OR (kind = 'package' AND NOT EXISTS (
+                 SELECT FROM scc_slot s WHERE s.job_id = build_jobs.id
+             )))
              AND ($5::text IS NULL OR arch = $5)",
-        id,
-        attempt,
-        state.as_str(),
-        reason,
-        arch.map(Arch::as_str),
     )
+    .bind(id)
+    .bind(attempt)
+    .bind(state.as_str())
+    .bind(reason)
+    .bind(arch.map(Arch::as_str))
     .execute(connection)
     .await
     .map_err(job_write)?;
