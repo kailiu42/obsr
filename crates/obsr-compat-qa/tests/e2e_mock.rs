@@ -689,6 +689,8 @@ esac
             .args(["e2e", subcommand])
             .env("PATH", path)
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
+            .env_remove("OBSR_E2E_KVM_BOOT_RPM")
+            .env_remove("OBSR_E2E_KVM_BOOT_SHA256")
             .kill_on_drop(true);
         command
     }
@@ -778,6 +780,8 @@ esac
             .env("MOCK_API", &server.secure_origin)
             .env("OBSR_E2E_KVM_POOL", "qa-kvm")
             .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin))
+            .env_remove("OBSR_E2E_KVM_BOOT_RPM")
+            .env_remove("OBSR_E2E_KVM_BOOT_SHA256")
             .env_remove("OSC_ACCESS_TOKEN")
             .env_remove("OSC_OIDC_CLIENT_SECRET")
             .env_remove("GITHUB_STEP_SUMMARY")
