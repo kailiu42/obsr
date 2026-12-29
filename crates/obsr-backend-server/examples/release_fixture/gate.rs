@@ -8,7 +8,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use obsr_db::build::transfers::Lease;
 use obsr_storage_client::ShardId;
-use obsr_storage_client::routes::TRANSFER_PREPARE_PATH;
+use obsr_storage_client::routes::TRANSFER_PREPARE_VIEWS_PATH;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::MAX_PACKAGE_JSON_BYTES;
 use obsr_storage_client::v1::transfer::TransferAttempt;
@@ -156,7 +156,7 @@ impl Gate {
         request: Request,
         next: Next,
     ) -> Response {
-        if request.uri().path() != TRANSFER_PREPARE_PATH {
+        if request.uri().path() != TRANSFER_PREPARE_VIEWS_PATH {
             return next.run(request).await;
         }
         match self.prepare_response(shard, request, next).await {
